@@ -18,6 +18,13 @@
     "credential_vault_pr": 316,
     "directory": "violet-sdk"
   },
+  "violet-rune": {
+    "url": "https://github.com/Immortal-Protocols/VioletOS.git",
+    "commit": "d4fd8041e0eb5d69395061ce3206033289182dd2",
+    "path": "apps/lib/violet-rune",
+    "directory": "violet-rune",
+    "stage": "local-review"
+  },
   "rust": "1.99.1",
   "zig": "0.15.2",
   "target": "aarch64-unknown-linux-musl"

@@ -135,6 +135,9 @@ fn local_status() -> View {
             Ok(false) => View::Linked { verified: false },
             Err(_) => View::VaultUnavailable,
         },
+        Err(_) if AccountStore::protected_data_exists().unwrap_or(false) => {
+            View::ProtectedAccountUnavailable
+        }
         Err(_) => View::VaultUnavailable,
     }
 }

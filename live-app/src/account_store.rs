@@ -69,6 +69,36 @@ impl Paths {
             record_stage: root.join("signal.account.new"),
         }
     }
+
+    fn record_exists(&self) -> io::Result<bool> {
+        Ok(self.record.try_exists()? || self.record_stage.try_exists()?)
+    }
+
+    // Preserve a volume with a lost account record and a surviving encrypted
+    // message journal or history import. It cannot safely start a new link.
+    fn orphaned_store_exists(&self) -> io::Result<bool> {
+        if self.record_exists()? {
+            return Ok(false);
+        }
+        let root = self.record.parent().expect("account directory");
+        for name in [
+            "signal.messages",
+            "signal.messages.new",
+            "signal.restored.archive.index",
+            "signal.restored.archive.index.new",
+            "signal.restored.history.index",
+            "signal.restored.history.index.new",
+        ] {
+            if root.join(name).try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn protected_data_exists(&self) -> io::Result<bool> {
+        Ok(self.record_exists()? || self.orphaned_store_exists()?)
+    }
 }
 
 fn read_wrapper(path: &Path) -> io::Result<Option<[u8; WRAPPER_BYTES]>> {
@@ -115,11 +145,22 @@ impl AccountStore {
         )
     }
 
+    /// Select the appropriate recovery screen from file existence alone.
+    pub fn protected_data_exists() -> io::Result<bool> {
+        Paths::at(Path::new(ROOT)).protected_data_exists()
+    }
+
     fn open_with(
         paths: Paths,
         wrap: impl FnOnce(&[u8; 32]) -> io::Result<[u8; WRAPPER_BYTES]>,
         unwrap: impl Fn(&[u8; WRAPPER_BYTES]) -> io::Result<[u8; 32]>,
     ) -> Result<Self, String> {
+        if paths
+            .orphaned_store_exists()
+            .map_err(|_| "Cannot check stored data")?
+        {
+            return Err("Existing protected data requires its original account".into());
+        }
         if let Some(wrapper) = read_wrapper(&paths.wrapper).map_err(|_| "Read protected key")? {
             if let Ok(key) = unwrap(&wrapper) {
                 return Ok(Self {
@@ -131,15 +172,7 @@ impl AccountStore {
         // A new executable may replace an unused wrapping key from an earlier
         // development build. Existing active or staged account data must fail
         // closed instead, including a pending registration.
-        if paths
-            .record
-            .try_exists()
-            .map_err(|_| "Cannot check the stored account")?
-            || paths
-                .record_stage
-                .try_exists()
-                .map_err(|_| "Cannot check the staged account")?
-        {
+        if paths.record_exists().map_err(|_| "Cannot check the stored account")? {
             return Err("Account is missing its accessible protected key".into());
         }
         let mut created_key = Zeroizing::new([0u8; 32]);
@@ -325,6 +358,73 @@ mod tests {
             )
             .is_err()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refused_upgrade_preserves_wrapper_and_records() {
+        let root = std::env::temp_dir().join(format!(
+            "signal-upgrade-lock-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let key = std::cell::RefCell::new(Zeroizing::new([0u8; 32]));
+        let store = AccountStore::open_with(
+            Paths::at(&root),
+            |data| {
+                **key.borrow_mut() = *data;
+                Ok([b's'; WRAPPER_BYTES])
+            },
+            |_| Ok(**key.borrow()),
+        )
+        .unwrap();
+        store.save_pending(b"synthetic pending").unwrap();
+        store.save_linked(b"synthetic linked").unwrap();
+        drop(store);
+        let paths = Paths::at(&root);
+        let old_wrapper = fs::read(&paths.wrapper).unwrap();
+        let old_account = fs::read(&paths.record).unwrap();
+        assert!(paths.protected_data_exists().unwrap());
+        let result = AccountStore::open_with(
+            Paths::at(&root),
+            |_| panic!("an updated executable must not replace the wrapped account key"),
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "synthetic changed digest")),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&paths.wrapper).unwrap(), old_wrapper);
+        assert_eq!(fs::read(&paths.record).unwrap(), old_account);
+        let original = AccountStore::open_with(
+            Paths::at(&root),
+            |_| panic!("the original executable uses its original wrapper"),
+            |_| Ok(**key.borrow()),
+        )
+        .unwrap();
+        assert_eq!(original.load().unwrap().unwrap().bytes(), b"synthetic linked");
+        drop(original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orphaned_message_journal_blocks_a_fresh_link() {
+        let root = std::env::temp_dir().join(format!(
+            "signal-orphan-lock-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("signal.messages.new"), b"synthetic existing journal").unwrap();
+        let paths = Paths::at(&root);
+        assert!(paths.protected_data_exists().unwrap());
+        let result = AccountStore::open_with(
+            paths,
+            |_| panic!("no new credential wrapping while a journal is present"),
+            |_| panic!("no attempt to unwrap a key for a new account"),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(root.join("signal.messages.new")).unwrap(),
+            b"synthetic existing journal"
+        );
+        assert!(!root.join("signal.account-key").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

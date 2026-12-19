@@ -1,0 +1,132 @@
+# Signal for Violet
+
+Native, independent Signal linked-device client for VioletOS. This source
+candidate provides the Rune inbox, contact lookup, foreground direct text
+messaging, durable encrypted outbox and inbound delivery/read state. It also
+supports receiving and opening authenticated direct media and long text. A
+separate optional history link requests and restores supported direct-text
+history; it describes partial imports as partial.
+
+The Signal protocol implementation is pinned upstream libsignal. The app
+does not synthesize contacts or message results for the linked-account path.
+The independent Rune chat crate accepts engine snapshots and intents. Its
+strict semantic allowlist excludes recipient fields, names, message contents,
+credentials and draft values. File inspection, message previews and network
+receipts use the existing Violet app and encrypted Storage interfaces.
+
+## Local installation scope
+
+- AArch64 Violet image with the app-bound credential vault and stable
+  semantic SDK from VioletOS drafts #316 and #315.
+- A fresh app installation using the native Store's bundled VBDL path and
+  the paired digest-bound `violet-install.json` descriptor.
+- The app currently runs foreground messaging and protects the local account
+  while unfocused. Normal in-place upgrades require trusted installer and
+  credential migration work described in [UPGRADE.md](UPGRADE.md).
+- Group records are retained encrypted and indicated generically. Outbound
+  attachments, group messaging, voice/video playback, full historical archive
+  fidelity and background reception still require implementation.
+
+To link a fresh authorized installation, choose **Link this device**, grant
+network access as requested, and scan the one-time code from Signal's Linked
+devices screen. Confirm on both devices. A failed or interrupted registration
+does not automatically retry an uncertain request; the app retains protected
+pending state with explicit recovery options.
+
+## Source pins and build
+
+The exact dependency revisions are in [DEPENDENCIES.json](DEPENDENCIES.json).
+Prepare clean checkouts of libsignal, Rune and a VioletOS repository
+containing the two pinned PR heads. From this repository, run the dependency
+setup tool with their paths:
+
+```sh
+python3 tools/prepare-deps.py \
+  --libsignal /path/to/libsignal \
+  --rune /path/to/rune \
+  --violet-repository /path/to/VioletOS
+```
+
+It rejects mismatched or modified tracked source and constructs the combined
+Violet SDK by overlaying only the actual credential-vault SDK changes onto
+the semantic SDK tree. The original local SDK's entire 69-file inventory and
+Git object hashes matched this reconstruction. Generated dependency links and
+SDK files are outside source control.
+
+The pinned build uses Rust 1.99.1, Zig 0.15.2 and the AArch64 musl target, plus
+Violet's cross-toolchain and pinned C++ runtime archives. Cargo runs offline
+with locked dependency versions. A clean preparation needs the Cargo registry
+and Git dependencies referenced by the lockfile, CMake, Ninja, Protobuf compiler
+and libclang. Keep dependencies and caches outside the committed source.
+
+Example host tests on an AArch64 macOS development host:
+
+```sh
+python3 tools/build.py --test --component live-app \
+  --toolchain /path/to/rust-toolchain \
+  --cargo-home /path/to/cargo-cache --target-dir /path/to/host-target \
+  --libclang /path/to/clang/lib
+```
+
+Run the same command with `--component live-messages`, `rune-chat`,
+`history-transfer` or `live-link` to exercise each component independently.
+
+Example privacy-remapped guest build with the original validated Zig musl
+C++ archives:
+
+```sh
+python3 tools/build.py --guest \
+  --toolchain /path/to/rust-toolchain \
+  --cargo-home /path/to/cargo-cache --target-dir /path/to/guest-target \
+  --libclang /path/to/clang/lib \
+  --violet-tools /path/to/VioletOS/tools \
+  --stock /path/to/violet-cross-toolchain --zig /path/to/zig \
+  --libcxx /path/to/libc++.a --libcxxabi /path/to/libc++abi.a \
+  --libunwind /path/to/libunwind.a
+```
+
+Those three archives are the Zig 0.15.2 Linux-musl C++ runtime for
+Cortex-A53, not macOS system archives. They can be obtained by compiling a
+small C++ standard-library program with
+`zig c++ -target aarch64-linux-musl -mcpu=cortex_a53 -O2 -fPIE -pie -static`
+using an isolated Zig cache, then selecting the resulting target C++ archives
+from that cache. Violet's own Rust-musl CRT and relocation seal are linked by
+the build tool. The release tool validates the resulting ELF and rejects local
+path leakage. Third-party notice review and an independent binary privacy
+audit are also required before distribution.
+
+## Release packaging
+
+Collect applicable package license records from the pinned guest dependency
+graph, review missing notices and any required attribution, and construct an
+inspected bundle:
+
+```sh
+python3 tools/collect-notices.py --cargo /path/to/cargo --rustc /path/to/rustc \
+  --cargo-home /path/to/cargo-cache --out /path/to/third-party-notices.zip
+
+python3 tools/package.py \
+  --binary /path/to/guest-target/aarch64-unknown-linux-musl/release/signal-violet-live \
+  --violet-tools /path/to/VioletOS/tools --violet-license /path/to/VioletOS/LICENSE \
+  --notices /path/to/reviewed-third-party-notices.zip --out /path/to/staging
+```
+
+The package contains a native `bin/signal` entry, the `net` capability, and
+license notices. It produces `signal-aarch64.vbdl` and a digest-bound
+`violet-install.json` fresh-install-only descriptor for the proposed native
+Store release flow. The build and packaging tools stop at local artifacts.
+The app source is AGPL-3.0-only; separately review the upstream libsignal,
+Rune, OpenCode, VioletOS, font and transitive dependency terms and provide the
+corresponding source and attribution with a distribution.
+
+Use a fresh isolated host APPSTORE fixture to check stream install, integrity
+and reboot behavior without opening any linked account:
+
+```sh
+python3 tools/verify-install.py --violet-repo /path/to/VioletOS \
+  --bundle /path/to/staging/signal-aarch64.vbdl \
+  --descriptor /path/to/staging/violet-install.json --rustc /path/to/rustc
+```
+
+Any live linking, media use, physical-device validation or release approval
+is separate from the synthetic fixtures.

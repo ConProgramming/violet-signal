@@ -1951,14 +1951,12 @@ dependencies = [
  "ring",
  "rune-codecs",
  "rune-core",
- "rune-cpu-boot",
  "rune-jpeg",
  "rune-runtime",
- "rune-runtime-paint",
- "rune-text",
  "rune-webp",
  "serde",
  "violet",
+ "violet-rune",
  "zeroize",
 ]
 
@@ -2140,6 +2138,18 @@ dependencies = [
  "fontdue",
  "libc",
  "ring",
+]
+
+[[package]]
+name = "violet-rune"
+version = "0.1.0"
+dependencies = [
+ "rune-core",
+ "rune-cpu-boot",
+ "rune-runtime",
+ "rune-runtime-paint",
+ "rune-text",
+ "violet",
 ]
 
 [[package]]

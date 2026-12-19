@@ -18,9 +18,7 @@ mod vault;
 pub mod view;
 use model::{BackendUi, ChatEngine};
 use rune_core::color::Color;
-use rune_cpu_boot::{Scene, Target, attach_text, fill_masks, paint};
 use rune_runtime::{Env, Runtime};
-use rune_text::{FontConfig, FontSmoothing, TextSystem};
 use std::error::Error;
 use view::{BG, ChatState, H, W};
 use violet::{
@@ -29,20 +27,10 @@ use violet::{
 };
 
 pub fn runtime(engine: &dyn ChatEngine, initial: Option<u64>) -> Runtime<ChatState> {
-    rune_runtime_paint::register_paint_hooks();
-    let mut text = TextSystem::with_config(FontConfig::new().system_fonts(false));
-    text.set_font_smoothing(FontSmoothing::Windfoil);
-    attach_text(&mut text.atlas);
     let initial_snapshot = engine.snapshot();
     let mut state = ChatState::new(initial_snapshot.clone(), initial);
     state.update_backend(initial_snapshot, BackendUi::from_engine(engine));
-    Runtime::with_text(
-        state,
-        view::view,
-        (W as f32, H as f32),
-        Env::new(false, 1.0),
-        text,
-    )
+    violet_rune::runtime(state, view::view, Env::new(false, 1.0))
 }
 /// Refresh the visible view after the caller changes the engine independently.
 pub fn refresh(rt: &mut Runtime<ChatState>, engine: &dyn ChatEngine) {
@@ -88,19 +76,7 @@ pub fn render(
     target: &mut [u8],
     dt: f64,
 ) -> Result<(), Box<dyn Error>> {
-    rt.frame(dt);
-    let core = rt.core_mut();
-    fill_masks(&mut core.text.atlas, 1);
-    let scene = Scene::new(
-        &core.instances,
-        &core.text.atlas,
-        &core.images,
-        (W, H),
-        Color::srgb(BG).premul_srgb(1.0),
-    );
-    paint(&scene, &mut Target::new(target, W, H), 1)
-        .map(|_| ())
-        .map_err(|why| format!("Rune CPU rejected frame: {why:?}").into())
+    violet_rune::render_cpu(rt, target, dt, Color::srgb(BG)).map_err(Into::into)
 }
 /// Allowlist authored controls and local opaque message rows. Message bodies,
 /// names, recipient fields, draft values and account metadata never leave the UI.

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Stage an inspected AArch64 Signal VBDL and digest-bound install descriptor."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--violet-tools", type=Path, required=True)
+    parser.add_argument("--notices", type=Path, required=True,
+                        help="Reviewed third-party notices ZIP for the exact build")
+    parser.add_argument("--violet-license", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    data = args.binary.read_bytes()
+    private = re.compile(rb"/Users/|/home/(?!runner/|build/)|Documents/ChatGPT|"
+                         rb"\.codex/worktrees|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
+                         rb"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{36,}", re.I)
+    if private.search(data) or str(Path.home()).encode() in data:
+        raise SystemExit("Private build-path or credential pattern found; packaging blocked")
+    sys.path.insert(0, str(args.violet_tools.resolve()))
+    import elf_check
+    details = elf_check.inspect(data, "aarch64")
+    if not details or not details["pie"] or elf_check.problems(details):
+        raise SystemExit("Invalid native ELF")
+    with zipfile.ZipFile(args.notices) as archive:
+        if archive.testzip() is not None:
+            raise SystemExit("Invalid third-party notices ZIP")
+        for item in archive.infolist():
+            if Path(item.filename).is_absolute() or ".." in Path(item.filename).parts:
+                raise SystemExit("Invalid notice archive path")
+    args.out.mkdir(parents=True, exist_ok=True)
+    bundle = args.out / "signal-aarch64.vbdl"
+    descriptor = args.out / "violet-install.json"
+    if bundle.exists() or descriptor.exists():
+        raise SystemExit("Output already exists. Choose a fresh staging directory.")
+    with tempfile.TemporaryDirectory(prefix="signal-vbdl-") as directory:
+        stage = Path(directory)
+        (stage / "bin").mkdir()
+        (stage / "licenses").mkdir()
+        binary = stage / "bin/signal"
+        shutil.copyfile(args.binary, binary)
+        binary.chmod(0o755)
+        notices = {
+            "Signal-AGPL-3.0.txt": ROOT / "LICENSE",
+            "libsignal-AGPL.txt": ROOT / "libsignal/LICENSE",
+            "Rune-MIT.txt": ROOT / "rune/LICENSE",
+            "OpenCode-MIT.txt": ROOT / "rune-chat/OPENCode-LICENSE",
+            "VioletOS-LICENSE.txt": args.violet_license,
+            "Go-fonts-LICENSE.txt": ROOT / "violet-sdk/fonts/LICENSE",
+            "Faceplate-Inter-OFL.txt": ROOT / "violet-sdk/fonts/faceplate/Inter-OFL.txt",
+            "Faceplate-GeistMono-OFL.txt": ROOT / "violet-sdk/fonts/faceplate/GeistMono-OFL.txt",
+            "Faceplate-SpaceGrotesk-OFL.txt": ROOT / "violet-sdk/fonts/faceplate/SpaceGrotesk-OFL.txt",
+            "Rune-Inter-LICENSE.txt": ROOT / "rune/crates/rune-text-fonts/assets/Inter-LICENSE.txt",
+            "Rune-IBMPlexMono-LICENSE.txt": ROOT / "rune/crates/rune-text-fonts/assets/IBMPlexMono-LICENSE.txt",
+            "NOTICE.txt": ROOT / "NOTICE",
+            "third-party-notices.zip": args.notices,
+        }
+        for name, source in notices.items():
+            target = stage / "licenses" / name
+            shutil.copyfile(source, target)
+            target.chmod(0o644)
+        subprocess.run([sys.executable, str(args.violet_tools / "vbundle.py"),
+                        "--dir", str(stage), "--entry", "bin/signal", "--manifest",
+                        str(ROOT / "live-app/manifest.txt"), "-o", str(bundle)], check=True)
+    subprocess.run([sys.executable, str(args.violet_tools / "vbundle.py"),
+                    "--inspect", str(bundle)], check=True)
+    payload = {"schema": 1, "package": "signal", "update_policy": "fresh-install-only",
+               "artifact_sha256": digest(bundle)}
+    descriptor.write_text(json.dumps(payload, indent=2) + "\n")
+    print(f"Inspected {bundle.stat().st_size:,} byte bundle ({payload['artifact_sha256']})")
+
+
+if __name__ == "__main__":
+    main()

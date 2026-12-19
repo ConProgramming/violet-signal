@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+for arg in "$@"; do
+    shift
+    case "$arg" in --target=aarch64-unknown-linux-musl|--target=aarch64-linux-musl) ;; *) set -- "$@" "$arg" ;; esac
+done
+exec "$SIGNAL_ZIG" cc -target aarch64-linux-musl -mcpu=cortex_a53 "$@"

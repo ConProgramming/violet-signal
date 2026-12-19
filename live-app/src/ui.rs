@@ -41,6 +41,7 @@ pub enum View {
     Pending,
     ConfirmReset,
     VaultUnavailable,
+    ProtectedAccountUnavailable,
     Error(&'static str),
     Hidden,
 }
@@ -109,7 +110,7 @@ fn buttons(view: &View) -> Vec<Button> {
             ),
             button(Action::Cancel, "signal.link.cancel", "Cancel", 668.0, false),
         ],
-        View::VaultUnavailable => vec![button(
+        View::VaultUnavailable | View::ProtectedAccountUnavailable => vec![button(
             Action::Check,
             "signal.vault.retry",
             "Check secure storage",
@@ -642,6 +643,18 @@ pub fn draw(
                 st::SOFT,
             );
         }
+        View::ProtectedAccountUnavailable => {
+            status(
+                canvas,
+                fonts,
+                "Protected data unavailable",
+                "Existing protected data is preserved",
+            );
+            centered(canvas, fonts, "Unlock Violet and check secure storage.", 306.0, st::INK);
+            centered(canvas, fonts, "If you recently updated Signal,", 365.0, st::SOFT);
+            centered(canvas, fonts, "reopen the original app version.", 394.0, st::SOFT);
+            centered(canvas, fonts, "This app cannot authorize key migration.", 436.0, st::SOFT);
+        }
         View::VaultUnavailable => {
             status(
                 canvas,
@@ -717,6 +730,14 @@ mod tests {
     use super::*;
     use qrcodegen::QrCodeEcc;
     use std::time::Duration;
+
+    #[test]
+    fn protected_account_only_offers_non_destructive_retry() {
+        let actions = buttons(&View::ProtectedAccountUnavailable);
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].action == Action::Check);
+        assert_eq!(actions[0].id, "signal.vault.retry");
+    }
 
     #[test]
     fn pairing_ui_exposes_actions_but_never_the_code() {

@@ -11,11 +11,9 @@ rune-jpeg = { path = "../rune/crates/rune-jpeg", default-features = false }
 rune-webp = { path = "../rune/crates/rune-webp", default-features = false }
 zeroize = "1"
 violet = { path = "../violet-sdk", default-features = false }
+violet-rune = { path = "../violet-rune" }
 rune-core = { path = "../rune/crates/rune-core", default-features = false }
 rune-runtime = { path = "../rune/crates/rune-runtime", default-features = false, features = ["text-full", "retained-paint"] }
-rune-runtime-paint = { path = "../rune/crates/rune-runtime-paint", default-features = false, features = ["retained-paint"] }
-rune-cpu-boot = { path = "../rune/crates/rune-cpu-boot" }
-rune-text = { path = "../rune/crates/rune-text", default-features = false, features = ["text-full", "embedded-sans"] }
 
 [profile.release]
 codegen-units = 16
