@@ -994,7 +994,7 @@ fn inbox(s: &ChatState) -> El {
     }
     if s.backend.unsupported_groups > 0 {
         list = list.child(col().w_full().padding(24.0).radius(24.0).fill(Color::srgb(TILE))
-            .child(label(&format!("{} group messages retained. Group conversations are not supported yet.", s.backend.unsupported_groups), 29.0, 500.0, SOFT).w_full().wrap()));
+            .child(label(&format!("{} unsupported group events are retained in protected storage.", s.backend.unsupported_groups), 29.0, 500.0, SOFT).w_full().wrap()));
     }
     for t in &s.snapshot.conversations {
         let preview = t

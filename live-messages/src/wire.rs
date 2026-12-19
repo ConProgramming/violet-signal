@@ -92,6 +92,18 @@ pub struct DataMessage {
     #[prost(uint32, optional, tag = "23")]
     pub expire_timer_version: Option<u32>,
 }
+/// SignalService.proto GroupContextV2, encoded inside DataMessage.group.
+#[derive(Clone, PartialEq, Message)]
+pub struct GroupContextV2 {
+    #[prost(bytes, optional, tag = "1")]
+    pub master_key: Option<Vec<u8>>,
+    #[prost(uint32, optional, tag = "2")]
+    pub revision: Option<u32>,
+    #[prost(bytes, optional, tag = "3")]
+    pub group_change: Option<Vec<u8>>,
+    #[prost(bytes, optional, tag = "4")]
+    pub delete_data: Option<Vec<u8>>,
+}
 #[derive(Clone, PartialEq, Message)]
 pub struct ReceiptMessage {
     #[prost(int32, optional, tag = "1")]

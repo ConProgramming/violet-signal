@@ -12,6 +12,7 @@ libsignal-provisioning = { path = "../libsignal/rust/provisioning" }
 libsignal-protocol = { path = "../libsignal/rust/protocol" }
 libsignal-core = { path = "../libsignal/rust/core" }
 libsignal-account-keys = { path = "../libsignal/rust/account-keys" }
+zkgroup = { path = "../libsignal/rust/zkgroup" }
 usernames = { path = "../libsignal/rust/usernames" }
 aes = "0.9.1"
 ctr = "0.10.1"

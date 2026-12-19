@@ -6,8 +6,8 @@ use signal_live_link::{
     DeviceMessage, LinkedAccount, MessagingConnection, MessagingError, MessagingEvent,
 };
 use signal_live_messages::{
-    Error as StoreError, MessageStore, OutboxItem, PreKeyKind, QueueKind, ReceiveOutcome,
-    RecipientDevice,
+    Error as StoreError, GroupFetchJob, GroupMemberState, GroupState, MessageStore, OutboxItem,
+    PreKeyKind, QueueKind, ReceiveOutcome, RecipientDevice,
 };
 use signal_runechat::model::BackendStatus;
 use std::{
@@ -41,6 +41,7 @@ pub enum Command {
 pub enum Event {
     Status(BackendStatus),
     Changed,
+    Received,
     Navigation(Result<u64, String>),
 }
 
@@ -314,11 +315,16 @@ async fn online(
                 }
             },
             _ = std::future::ready(()), if has_work => {
-                match send_next(connection, account, store).await {
+                match send_next(connection, account, store, events).await {
                     Ok(sent) if sent => changed(events),
-                    Ok(_) => match download_next_attachment(connection, store).await {
+                    Ok(_) => match refresh_next_group(connection, account, store, events).await {
                         Ok(true) => changed(events),
-                        Ok(false) => has_work = false,
+                        Ok(false) => match download_next_attachment(connection, store).await {
+                            Ok(true) => changed(events),
+                            Ok(false) => has_work = false,
+                            Err(WorkError::Network(_)) => return true,
+                            Err(WorkError::Store) => { status(events, BackendStatus::Error); return false; },
+                        },
                         Err(WorkError::Network(_)) => return true,
                         Err(WorkError::Store) => { status(events, BackendStatus::Error); return false; },
                     },
@@ -584,10 +590,15 @@ async fn send_next(
     connection: &MessagingConnection,
     account: &LinkedAccount,
     store: &SharedStore,
+    events: &mpsc::Sender<Event>,
 ) -> WorkResult<bool> {
     let Some(job) = store.lock().map_err(|_| WorkError::Store)?.next_queued()? else {
         return Ok(false);
     };
+    if !authorize_group_send(connection, account, store, job.id, events).await? {
+        store.lock().map_err(|_| WorkError::Store)?.mark_failed(job.id)?;
+        return Ok(true);
+    }
     let prepared = recipients_for(connection, store, &job, account).await;
     let mut recipients = match prepared {
         Ok(recipients) if !recipients.is_empty() => recipients,
@@ -636,6 +647,10 @@ async fn send_next(
         // This transition must precede the first network await. A lock, focus
         // loss, cancellation or process exit can otherwise interrupt the send
         // after service acceptance and cause an automatic duplicate attempt.
+        if !authorize_group_send(connection, account, store, job.id, events).await? {
+            store.lock().map_err(|_| WorkError::Store)?.mark_failed(job.id)?;
+            return Ok(true);
+        }
         store
             .lock()
             .map_err(|_| WorkError::Store)?
@@ -700,4 +715,56 @@ async fn send_next(
         .map_err(|_| WorkError::Store)?
         .mark_failed(job.id)?;
     Ok(true)
+}
+
+async fn refresh_group(
+    connection: &MessagingConnection, account: &LinkedAccount, store: &SharedStore,
+    job: &GroupFetchJob, events: &mpsc::Sender<Event>,
+) -> WorkResult<()> {
+    match connection.fetch_group_state(&job.master_key, account.pni()).await {
+        Ok(snapshot) => {
+            if snapshot.group_id != job.group_id {
+                return Err(WorkError::Network(MessagingError::Rejected));
+            }
+            let state = GroupState {
+                group_id: snapshot.group_id, title: snapshot.title.clone(), revision: snapshot.revision,
+                members: snapshot.members.iter().map(|member| GroupMemberState {
+                    service_id: member.service_id, administrator: member.administrator,
+                    joined_revision: member.joined_revision,
+                }).collect(),
+                announcements_only: snapshot.announcements_only, terminated: snapshot.terminated,
+                disappearing_seconds: snapshot.disappearing_seconds,
+            };
+            let incoming = store.lock().map_err(|_| WorkError::Store)?.apply_group_state(state)?;
+            if incoming > 0 {
+                let _ = events.send(Event::Received);
+            }
+        }
+        Err(MessagingError::NotFound | MessagingError::Unsupported | MessagingError::Rejected) => {
+            // No authenticated current membership means no send authority.
+            store.lock().map_err(|_| WorkError::Store)?.revoke_group_state(&job.group_id)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+async fn refresh_next_group(
+    connection: &MessagingConnection, account: &LinkedAccount, store: &SharedStore,
+    events: &mpsc::Sender<Event>,
+) -> WorkResult<bool> {
+    let job = store.lock().map_err(|_| WorkError::Store)?.next_group_fetch()?;
+    let Some(job) = job else { return Ok(false); };
+    refresh_group(connection, account, store, &job, events).await?;
+    Ok(true)
+}
+
+async fn authorize_group_send(
+    connection: &MessagingConnection, account: &LinkedAccount, store: &SharedStore, id: u64,
+    events: &mpsc::Sender<Event>,
+) -> WorkResult<bool> {
+    let job = store.lock().map_err(|_| WorkError::Store)?.group_send_fetch(id)?;
+    let Some(job) = job else { return Ok(true); };
+    refresh_group(connection, account, store, &job, events).await?;
+    Ok(store.lock().map_err(|_| WorkError::Store)?.group_send_authorized(id)?)
 }

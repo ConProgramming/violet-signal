@@ -23,9 +23,11 @@ receipts use the existing Violet app and encrypted Storage interfaces.
 - The app currently runs foreground messaging and protects the local account
   while unfocused. Normal in-place upgrades require trusted installer and
   credential migration work described in [UPGRADE.md](UPGRADE.md).
-- Group records are retained encrypted and indicated generically. Outbound
-  attachments, group messaging, voice/video playback, full historical archive
-  fidelity and background reception still require implementation.
+- Existing GroupV2 text conversations are discovered from authenticated
+  incoming messages. Current membership and per-member delivery are checked
+  by the group transport described in [GROUPS.md](GROUPS.md). Group creation,
+  group media, voice/video playback, full historical archive fidelity, and
+  background reception remain separate work.
 
 To link a fresh authorized installation, choose **Link this device**, grant
 network access as requested, and scan the one-time code from Signal's Linked

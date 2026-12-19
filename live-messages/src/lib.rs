@@ -2,6 +2,8 @@
 //! Durable local linked-device Signal messaging. Every successful protocol
 //! mutation and its corresponding app record share one encrypted commit.
 mod attachments;
+mod groups;
+pub use groups::{GroupConversationView, GroupFetchJob, GroupId, GroupMemberState, GroupState};
 mod contacts;
 pub use attachments::{
     AttachmentData, AttachmentId, AttachmentJob, AttachmentKind, AttachmentState, AttachmentView,
@@ -228,6 +230,7 @@ pub enum QueueKind {
     Text,
     Sync,
     Receipt,
+    GroupText,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -404,7 +407,7 @@ impl Queued {
     /// Signal clients mark the initial contact request urgent so the primary
     /// wakes promptly. Ordinary sent/read sync and delivery receipts are not.
     fn urgent(&self) -> Result<bool> {
-        if self.kind == QueueKind::Text {
+        if matches!(self.kind, QueueKind::Text | QueueKind::GroupText) {
             return Ok(true);
         }
         if self.kind != QueueKind::Sync || self.payload.0.is_empty() {
@@ -624,6 +627,11 @@ impl Journal {
             return Err(Error::State);
         }
         item.state = state;
+        if item.kind == QueueKind::GroupText {
+            let message = item.message.ok_or(Error::State)?;
+            groups::update_group_delivery(self, message)?;
+            return Ok(());
+        }
         if let Some(message) = item.message {
             if let Some(row) = self.messages.iter_mut().find(|row| row.id == message) {
                 if row.state <= Delivery::Submitted || state >= row.state {
@@ -1762,13 +1770,8 @@ impl MessageStore {
                 return s.retain_unknown(source.service_id_string(), timestamp, raw_envelope);
             }
             if data.group.is_some() {
-                let bytes =
-                    if data.view_once == Some(true) || data.expire_timer.unwrap_or_default() != 0 {
-                        raw_envelope
-                    } else {
-                        padded
-                    };
-                return s.retain_unknown("unsupported-group".to_owned(), timestamp, bytes);
+                return groups::receive_group(s, source, source_device, false, sealed, timestamp,
+                    data, padded, raw_envelope);
             }
             if data.view_once == Some(true) || data.expire_timer.unwrap_or_default() != 0 {
                 return s.retain_unknown(source.service_id_string(), timestamp, raw_envelope);
@@ -1837,14 +1840,9 @@ impl MessageStore {
             if let Some(sent) = &sync.sent {
                 if let Some(data) = &sent.message {
                     if data.group.is_some() {
-                        let bytes = if data.view_once == Some(true)
-                            || data.expire_timer.unwrap_or_default() != 0
-                        {
-                            raw_envelope
-                        } else {
-                            padded
-                        };
-                        return s.retain_unknown("unsupported-group".to_owned(), timestamp, bytes);
+                        let stamp = sent.timestamp.or(data.timestamp).unwrap_or_default();
+                        return groups::receive_group(s, source, source_device, true, false, stamp,
+                            data, padded, raw_envelope);
                     }
                     let target = wire::service_id(
                         sent.destination.as_deref(),
@@ -2336,10 +2334,16 @@ fn submit_in(s: &mut Journal, id: u64, own: ServiceId) -> Result<()> {
         let content = wire::Content::decode(wire::unpad(&q.payload.0).ok_or(Error::State)?)
             .map_err(|_| Error::State)?;
         Some((
-            service(&q.target)?,
             q.timestamp,
-            content.data.ok_or(Error::State)?,
+            sent_content(service(&q.target)?, q.timestamp, content.data.ok_or(Error::State)?),
         ))
+    } else if q.kind == QueueKind::GroupText
+        && s.outbox.iter().filter(|other| other.kind == QueueKind::GroupText
+            && other.message == q.message && other.id != id).all(|other| other.state >= Delivery::Submitted)
+    {
+        let content = wire::Content::decode(wire::unpad(&q.payload.0).ok_or(Error::State)?)
+            .map_err(|_| Error::State)?;
+        Some((q.timestamp, groups::group_sent(q.timestamp, content.data.ok_or(Error::State)?)))
     } else {
         None
     };
@@ -2353,12 +2357,12 @@ fn submit_in(s: &mut Journal, id: u64, own: ServiceId) -> Result<()> {
     job.payload.0.clear();
     job.devices.clear();
     job.prepared_complete = false;
-    if let Some((target, timestamp, data)) = transcript {
+    if let Some((timestamp, content)) = transcript {
         let _ = s.add_queue(
             own,
             timestamp,
             QueueKind::Sync,
-            sent_content(target, timestamp, data),
+            content,
             None,
         )?;
     }
@@ -2376,7 +2380,7 @@ fn update_receipt(
         .outbox
         .iter()
         .filter(|q| {
-            q.kind == QueueKind::Text
+            matches!(q.kind, QueueKind::Text | QueueKind::GroupText)
                 && q.state == Delivery::Uncertain
                 && q.target == source
                 && timestamps.contains(&q.timestamp)
@@ -2385,6 +2389,12 @@ fn update_receipt(
         .collect::<Vec<_>>();
     for id in confirmed {
         submit_in(s, id, own)?;
+    }
+    let group_jobs = s.outbox.iter().filter(|q| q.kind == QueueKind::GroupText
+        && q.target == source && timestamps.contains(&q.timestamp)
+        && q.state >= Delivery::Submitted).map(|q| (q.id, q.state.max(delivery))).collect::<Vec<_>>();
+    for (job, state) in group_jobs {
+        s.set_state(job, state)?;
     }
     for row in s
         .messages

@@ -69,6 +69,8 @@ pub use libsignal_net_chat::grpc::{
     keys::{PreKeyCounts, PreKeysResponse},
 };
 pub(crate) mod fixture;
+mod groups;
+pub use groups::{GroupMember, GroupSnapshot};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);

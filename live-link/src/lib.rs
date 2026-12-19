@@ -9,6 +9,7 @@ mod wire;
 pub use account::{LinkedAccount, PendingRegistration, PreparedLink};
 pub use network::{LinkSession, connect_history_transport};
 pub use messaging::{HistoryCdnResponse, history_cdn_get};
+pub use messaging::{GroupMember, GroupSnapshot};
 pub use messaging::{DeviceMessage, IncomingEnvelope, MessagingConnection, MessagingError, MessagingEvent, PreKeyCounts, PreKeysResponse, LinkedDevice};
 use serde::{Deserialize, Serialize};
 

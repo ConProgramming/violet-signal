@@ -14,14 +14,14 @@ use signal_live_link::LinkedAccount;
 use signal_live_messages::{
     AttachmentId, AttachmentKind, AttachmentState as StoredAttachmentState, AttachmentView,
     ContactView, ConversationView, Delivery as StoredDelivery, Error as StoreError, MessageStore,
-    OutboxItem,
+    GroupConversationView, OutboxItem, QueueKind,
 };
 use signal_runechat::model::{
     Attachment, AttachmentPreview, AttachmentState, BackendStatus, ChatEngine, Contact,
     Conversation, Delivery, Intent, Message, Outcome, Snapshot,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -124,6 +124,7 @@ struct Projection {
     attachments: Vec<Attachment>,
     unsupported_groups: usize,
     targets: HashMap<u64, ServiceId>,
+    groups: HashSet<u64>,
     retry_jobs: HashMap<u64, u64>,
 }
 
@@ -135,6 +136,7 @@ impl Projection {
             attachments: Vec::new(),
             unsupported_groups: 0,
             targets: HashMap::new(),
+            groups: HashSet::new(),
             retry_jobs: HashMap::new(),
         }
     }
@@ -154,6 +156,7 @@ impl Projection {
             // contact sync, receipts, and sent transcripts remain backend work.
             let retry = queued.iter().find(|job| {
                 job.target == conversation.target
+                    && job.kind != QueueKind::GroupText
                     && job.message_id.is_some()
                     && matches!(
                         job.state,
@@ -186,6 +189,23 @@ impl Projection {
             });
         }
         result
+    }
+
+    fn merge_groups(&mut self, groups: Vec<GroupConversationView>, zone: &str) {
+        for group in groups {
+            self.groups.insert(group.id);
+            let messages = group.messages.iter()
+                .skip(group.messages.len().saturating_sub(VISIBLE_HISTORY))
+                .map(|message| Message {
+                    id: message.id, mine: message.mine,
+                    text: message.text.clone(), timestamp: time_label(message.timestamp, zone),
+                    delivery: delivery(message.delivery),
+                }).collect();
+            self.snapshot.conversations.push(Conversation {
+                id: group.id, name: group.name.clone(), messages, unread: group.unread,
+                can_send: group.can_send, can_pause: false, can_retry: group.can_retry,
+            });
+        }
     }
 }
 
@@ -252,21 +272,28 @@ impl ProductionEngine {
     }
 
     fn refresh_projection(&mut self) -> Result<(), String> {
-        let (mut conversations, contacts, queued, attachments, unsupported_groups) = {
+        let ((mut conversations, contacts, queued, attachments, unsupported_groups), groups) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "Protected message storage is unavailable")?;
-            store
-                .ui_snapshot_with_attachments()
-                .map_err(|error| error.to_string())?
+            (store.ui_snapshot_with_attachments().map_err(|error| error.to_string())?,
+                store.group_conversations().map_err(|error| error.to_string())?)
         };
         merge_history(
             self.history.as_ref(),
             &mut conversations,
             self.history_focus,
         )?;
+        let order = conversations.iter().map(|conversation| (
+            conversation.id, conversation.messages.last().map_or(0, |message| message.timestamp)
+        )).chain(groups.iter().map(|group| (
+            group.id, group.messages.last().map_or(0, |message| message.timestamp)
+        ))).collect::<HashMap<_, _>>();
         self.projection = Projection::new(conversations, contacts, queued, self.zone);
+        self.projection.merge_groups(groups, self.zone);
+        self.projection.snapshot.conversations.sort_by_key(|conversation|
+            core::cmp::Reverse(order.get(&conversation.id).copied().unwrap_or_default()));
         if self.history.is_some() {
             self.projection.snapshot.source = "Linked Signal · recent restored history".into();
         }
@@ -470,6 +497,7 @@ impl ChatEngine for ProductionEngine {
                 self.store_action(|store| {
                     store.queue_contact_request(Timestamp::from_epoch_millis(now_ms()))
                 })?;
+                self.store_action(|store| store.request_group_refresh())?;
                 if let Some(network) = &self.network {
                     if !network.command(Command::Refresh) {
                         return Err("Signal is busy. Try again.".into());
@@ -480,8 +508,13 @@ impl ChatEngine for ProductionEngine {
                 self.refresh_projection()?;
             }
             Intent::MarkRead { conversation } => {
-                self.history_focus = Some(*conversation);
-                self.store_action(|store| store.mark_read(*conversation))?;
+                if self.projection.groups.contains(conversation) {
+                    self.history_focus = None;
+                    self.store_action(|store| store.mark_group_read(*conversation))?;
+                } else {
+                    self.history_focus = Some(*conversation);
+                    self.store_action(|store| store.mark_read(*conversation))?;
+                }
                 self.refresh_projection()?;
                 self.wake();
             }
@@ -489,10 +522,14 @@ impl ChatEngine for ProductionEngine {
                 if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
                     return Err("Message is empty or too large".into());
                 }
-                let target = self.target(*conversation)?;
-                self.store_action(|store| {
-                    store.queue_text(target, text, Timestamp::from_epoch_millis(now_ms()))
-                })?;
+                if self.projection.groups.contains(conversation) {
+                    self.store_action(|store| store.queue_group_text(*conversation, text, Timestamp::from_epoch_millis(now_ms())))?;
+                } else {
+                    let target = self.target(*conversation)?;
+                    self.store_action(|store| {
+                        store.queue_text(target, text, Timestamp::from_epoch_millis(now_ms()))
+                    })?;
+                }
                 // A successful action means durable queue acceptance, even if
                 // the transport is currently offline. The controller may now
                 // clear its draft without risking lost messages.
@@ -502,12 +539,16 @@ impl ChatEngine for ProductionEngine {
                 }
             }
             Intent::Retry { conversation } => {
-                let job = *self
-                    .projection
-                    .retry_jobs
-                    .get(conversation)
-                    .ok_or("There is no interrupted send to retry")?;
-                self.store_action(|store| store.retry(job))?;
+                if self.projection.groups.contains(conversation) {
+                    self.store_action(|store| store.retry_group(*conversation))?;
+                } else {
+                    let job = *self
+                        .projection
+                        .retry_jobs
+                        .get(conversation)
+                        .ok_or("There is no interrupted send to retry")?;
+                    self.store_action(|store| store.retry(job))?;
+                }
                 self.wake();
                 if self.refresh_projection().is_err() {
                     self.stop_on_storage_error();
@@ -558,7 +599,7 @@ impl ChatEngine for ProductionEngine {
                         self.status = status;
                         changed = true;
                     }
-                    Event::Changed => update_projection = true,
+                    Event::Changed | Event::Received => update_projection = true,
                     Event::Navigation(result) => {
                         self.resolving = false;
                         self.navigation = Some(result);

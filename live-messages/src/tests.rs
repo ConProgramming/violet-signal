@@ -6,6 +6,128 @@ use rand::RngCore;
 use std::cell::RefCell;
 use uuid::Uuid;
 
+fn synthetic_group_state(
+    key: [u8; 32], revision: u32, members: &[ServiceId], announcements_only: bool,
+) -> GroupState {
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    GroupState {
+        group_id: GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key)).get_group_identifier(),
+        title: "Synthetic project group".to_owned(),
+        revision,
+        members: members.iter().map(|member| GroupMemberState {
+            service_id: *member, administrator: false, joined_revision: 1,
+        }).collect(),
+        announcements_only,
+        terminated: false,
+        disappearing_seconds: 0,
+    }
+}
+
+#[test]
+fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
+    block_on(async {
+        let mut random = rng().unwrap();
+        let root = KeyPair::generate(&mut random);
+        let shared = IdentityKeyPair::generate(&mut random);
+        let alice_f = Fixture::new(71, 1, Some(shared), root.public_key, false);
+        let linked_f = Fixture::new(71, 2, Some(shared), root.public_key, false);
+        let bob_f = Fixture::new(72, 1, None, root.public_key, false);
+        let carol_f = Fixture::new(73, 1, None, root.public_key, false);
+        let mut alice = alice_f.open();
+        let mut bob = bob_f.open();
+        let mut carol = carol_f.open();
+        let mut linked = linked_f.open();
+        let members = [alice.own_aci(), bob.own_aci(), carol.own_aci()];
+        let key = [44; 32];
+        let stamp = time(100).epoch_millis();
+        let context = wire::GroupContextV2 {
+            master_key: Some(key.to_vec()), revision: Some(2), group_change: None, delete_data: None,
+        };
+        // Genuine libsignal unicast encryption of a GroupContextV2, as used in
+        // Signal's normal group-send fallback, not plain fixture injection.
+        let (sequence, mut journal) = bob.load().unwrap();
+        let inbound_job = journal.add_queue(
+            alice.own_aci(), stamp, QueueKind::Text,
+            wire::Content { data: Some(wire::DataMessage {
+                body: Some("Synthetic incoming group message".into()), timestamp: Some(stamp),
+                group: Some(context.encode_to_vec()), ..Default::default()
+            }), ..Default::default() }, None,
+        ).unwrap();
+        bob.commit(sequence, &journal).unwrap();
+        let encrypted = bob.prepare_queued(inbound_job, &[bundle(&alice, ServiceIdKind::Aci, true)]).await.unwrap();
+        let raw = envelope(bob.own_aci(), bob.own_device_id(), alice.own_aci(),
+            Timestamp::from_epoch_millis(stamp), &encrypted[0], 91);
+        assert_eq!(alice.receive(&raw, time(200)).await.unwrap(), ReceiveOutcome::Sync);
+        assert!(alice.group_conversations().unwrap().is_empty());
+        // Group context and ratchet mutation survived a restart, before
+        // membership was authenticated by the separate group transport.
+        drop(alice);
+        let mut alice = alice_f.open();
+        let pending = alice.next_group_fetch().unwrap().unwrap();
+        assert_eq!(*pending.master_key, key);
+        alice.apply_group_state(synthetic_group_state(key, 2, &members, false)).unwrap();
+        let groups = alice.group_conversations().unwrap();
+        let id = groups[0].id;
+        assert_eq!(groups[0].messages.len(), 1);
+        assert!(groups[0].messages[0].text.ends_with("Synthetic incoming group message"));
+        assert!(groups[0].can_send && groups[0].unread == 1);
+        assert!(alice.next_group_fetch().unwrap().is_none());
+        assert_eq!(alice.receive(&raw, time(200)).await.unwrap(), ReceiveOutcome::Duplicate);
+        let message = alice.queue_group_text(id, "Synthetic outbound group message", time(300)).unwrap();
+        // No members are inferred from the sender or contact list. The queue
+        // has no group ciphertext jobs until the service snapshot is applied.
+        assert!(!alice.queued().unwrap().iter().any(|q| q.kind == QueueKind::GroupText));
+        alice.apply_group_state(synthetic_group_state(key, 2, &members, false)).unwrap();
+        let jobs = alice.queued().unwrap().into_iter().filter(|q| q.kind == QueueKind::GroupText).collect::<Vec<_>>();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|q| q.message_id == Some(message) && q.target != alice.own_aci()));
+        for (i, target) in [&mut bob, &mut carol].into_iter().enumerate() {
+            let job = jobs.iter().find(|q| q.target == target.own_aci()).unwrap();
+            assert!(alice.group_send_authorized(job.id).unwrap());
+            let prepared = alice.prepare_queued(job.id, &[bundle(target, ServiceIdKind::Aci, true)]).await.unwrap();
+            alice.mark_attempted(job.id).unwrap();
+            let raw = envelope(alice.own_aci(), alice.own_device_id(), target.own_aci(), job.timestamp, &prepared[0], 92 + i as u8);
+            target.receive(&raw, time(400)).await.unwrap();
+            target.apply_group_state(synthetic_group_state(key, 2, &members, false)).unwrap();
+            assert!(target.group_conversations().unwrap()[0].messages.last().unwrap().text.ends_with("Synthetic outbound group message"));
+            alice.mark_submitted(job.id).unwrap();
+            let row = alice.messages().unwrap().into_iter().find(|row| row.id == message).unwrap();
+            if i == 0 { assert!(row.state < Delivery::Submitted); }
+            else { assert_eq!(row.state, Delivery::Submitted); }
+        }
+        let (_, journal) = alice.load().unwrap();
+        let sync_jobs = journal.outbox.iter().filter(|q| q.kind == QueueKind::Sync).filter_map(|q| {
+            let content = wire::Content::decode(wire::unpad(&q.payload.0)?).ok()?;
+            let sent = content.sync?.sent?;
+            Some((q.id, sent))
+        }).collect::<Vec<_>>();
+        assert_eq!(sync_jobs.len(), 1, "one linked-device group transcript for the complete fanout");
+        assert!(sync_jobs[0].1.destination.is_none() && sync_jobs[0].1.destination_binary.is_none());
+        let sync = alice.outbox_item(sync_jobs[0].0).unwrap();
+        let prepared = alice.prepare_queued(sync.id, &[bundle(&linked, ServiceIdKind::Aci, true)]).await.unwrap();
+        let raw = envelope(alice.own_aci(), alice.own_device_id(), linked.own_aci(), sync.timestamp, &prepared[0], 95);
+        linked.receive(&raw, time(500)).await.unwrap();
+        linked.apply_group_state(synthetic_group_state(key, 2, &members, false)).unwrap();
+        assert!(linked.group_conversations().unwrap()[0].messages[0].mine);
+        assert_eq!(linked.group_conversations().unwrap()[0].messages[0].text, "Synthetic outbound group message");
+        alice.mark_group_read(id).unwrap();
+        assert_eq!(alice.group_conversations().unwrap()[0].unread, 0);
+        let next = alice.queue_group_text(id, "Synthetic future send", time(600)).unwrap();
+        alice.apply_group_state(synthetic_group_state(key, 2, &members, false)).unwrap();
+        let old = alice.queued().unwrap().into_iter().filter(|q| q.message_id == Some(next)).collect::<Vec<_>>();
+        assert_eq!(old.len(), 2);
+        let remaining = [alice.own_aci(), bob.own_aci()];
+        alice.apply_group_state(synthetic_group_state(key, 3, &remaining, false)).unwrap();
+        for job in old {
+            assert!(!alice.group_send_authorized(job.id).unwrap(), "previous revision ciphertext cannot resume");
+        }
+        assert!(alice.apply_group_state(synthetic_group_state(key, 2, &members, false)).is_err());
+        alice.apply_group_state(synthetic_group_state(key, 4, &remaining, true)).unwrap();
+        assert!(!alice.group_conversations().unwrap()[0].can_send);
+        assert!(alice.queue_group_text(id, "Not allowed", time(700)).is_err());
+    });
+}
+
 struct Fixture {
     root: PathBuf,
     seed: AccountSeed,

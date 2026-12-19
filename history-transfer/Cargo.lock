@@ -3049,6 +3049,7 @@ dependencies = [
  "usernames",
  "uuid",
  "zeroize",
+ "zkgroup",
 ]
 
 [[package]]

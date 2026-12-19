@@ -15,6 +15,7 @@ fixture = ["dep:violet", "dep:futures-executor"]
 [dependencies]
 libsignal-protocol = { path = "../libsignal/rust/protocol" }
 libsignal-core = { path = "../libsignal/rust/core" }
+zkgroup = { path = "../libsignal/rust/zkgroup" }
 signal-live-link = { path = "../live-link", optional = true }
 violet = { path = "../violet-sdk", default-features = false, optional = true }
 async-trait = "0.1"
