@@ -7,6 +7,7 @@ use crate::{
 use rune_core::{color::Color, tok::TextStyle};
 use rune_runtime::{Cx, El, ScrollSpec, Tx, col, el, row, text};
 use std::collections::HashMap;
+use zeroize::Zeroize;
 
 pub const W: u32 = 720;
 pub const H: u32 = 1600;
@@ -32,6 +33,7 @@ enum Page {
 #[derive(Clone, Copy)]
 enum Tap {
     Home,
+    Background,
     Back,
     Open(u64),
     Contact(u64),
@@ -77,6 +79,10 @@ pub struct ChatState {
     pub intents: Vec<Intent>,
     pub error: Option<&'static str>,
     pub exit_requested: bool,
+    pub background_available: bool,
+    pub background_active: bool,
+    pub background_requested: bool,
+    pub background_notice: Option<&'static str>,
 }
 impl ChatState {
     pub fn new(snapshot: Snapshot, initial: Option<u64>) -> Self {
@@ -111,6 +117,10 @@ impl ChatState {
             intents: Vec::new(),
             error: None,
             exit_requested: false,
+            background_available: false,
+            background_active: false,
+            background_requested: false,
+            background_notice: None,
         }
     }
     pub fn editing(&self) -> bool {
@@ -199,6 +209,42 @@ impl ChatState {
     pub fn blur(&mut self) {
         self.keyboard = false;
         self.awaiting_navigation = false;
+    }
+    /// The controller is being detached; clear user input and the owned
+    /// snapshot before dropping Rune's retained view.
+    pub fn purge_private_view(&mut self) {
+        self.blur();
+        self.draft.zeroize();
+        self.recipient.zeroize();
+        for draft in self.drafts.values_mut() {
+            draft.zeroize();
+        }
+        self.drafts.clear();
+        for conversation in &mut self.snapshot.conversations {
+            conversation.name.zeroize();
+            for message in &mut conversation.messages {
+                message.text.zeroize();
+                message.timestamp.zeroize();
+            }
+        }
+        self.snapshot.conversations.clear();
+        for contact in &mut self.backend.contacts {
+            contact.name.zeroize();
+            contact.address_hint.zeroize();
+        }
+        self.backend.contacts.clear();
+        if let Some(mut preview) = self.backend.attachment_preview.take() {
+            preview.clear();
+        }
+        self.backend.attachments.clear();
+        for intent in &mut self.intents {
+            match intent {
+                Intent::OpenOrCreate { recipient } => recipient.zeroize(),
+                Intent::Send { text, .. } => text.zeroize(),
+                _ => {}
+            }
+        }
+        self.intents.clear();
     }
     fn editor(&mut self) -> (&mut String, &mut usize, usize) {
         let (field, cursor, max) = if self.page == Page::New {
@@ -369,6 +415,7 @@ impl ChatState {
         }
         match tap {
             Tap::Home => self.exit_requested = true,
+            Tap::Background if self.background_available => self.background_requested = true,
             Tap::DownloadAttachment(message, index) => self
                 .intents
                 .push(Intent::DownloadAttachment { message, index }),
@@ -1037,6 +1084,33 @@ fn keyboard(s: &ChatState) -> El {
 }
 fn inbox(s: &ChatState) -> El {
     let mut list = col().w_full().padding(28.0).gap(10.0);
+    if s.background_available {
+        let words = if s.background_active {
+            "Stop background sync"
+        } else {
+            "Background sync"
+        };
+        let mut panel = col()
+            .w_full()
+            .padding(20.0)
+            .gap(14.0)
+            .radius(26.0)
+            .fill(Color::srgb(TILE))
+            .child(control(
+                "signal.control.background",
+                words,
+                words,
+                460.0,
+                74.0,
+                false,
+                true,
+                Tap::Background,
+            ));
+        if let Some(notice) = s.background_notice {
+            panel = panel.child(label(notice, 25.0, 400.0, SOFT).w_full().wrap());
+        }
+        list = list.child(panel);
+    }
     if s.backend.status != BackendStatus::Ready
         || s.snapshot.conversations.is_empty()
         || s.error.is_some()

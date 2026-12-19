@@ -21,14 +21,22 @@ receipts use the existing Violet app and encrypted Storage interfaces.
   semantic SDK from VioletOS drafts #316 and #315.
 - A fresh app installation using the native Store's bundled VBDL path and
   the paired digest-bound `violet-install.json` descriptor.
-- The app currently runs foreground messaging and protects the local account
-  while unfocused. Normal in-place upgrades require trusted installer and
-  credential migration work described in [UPGRADE.md](UPGRADE.md).
+- On Violet runtimes with the authorized background-session feature, the
+  inbox offers **Background sync**. Approve Violet's trusted system sheet to
+  continue the existing connection, encrypted message sync and durable outbox
+  processing while behind another app. A content-free native notification
+  reports incoming activity.
+- Each session expires after ten minutes and ends immediately on screen lock,
+  sleep, trusted overlays, memory pressure or loss of authorization. The app
+  discards its Rune view when hidden and never reopens its vault in the
+  background. Older runtimes use foreground-only messaging.
+- Normal in-place upgrades require trusted installer and credential migration
+  work described in [UPGRADE.md](UPGRADE.md).
 - Existing GroupV2 text conversations are discovered from authenticated
   incoming messages. Current membership and per-member delivery are checked
   by the group transport described in [GROUPS.md](GROUPS.md). Direct outbound
-  files are supported; group creation, group media, voice/video playback,
-  full historical archive fidelity and background reception remain separate work.
+  files are supported. Group creation, group media, voice/video playback and
+  full historical archive fidelity remain separate work.
 
 To link a fresh authorized installation, choose **Link this device**, grant
 network access as requested, and scan the one-time code from Signal's Linked
@@ -78,6 +86,9 @@ media/streaming support. Tests use synthetic recipients, a mocked CDN transport,
 and genuine libsignal recipient encryption, without transmitting user data.
 
 ## Source pins and build
+
+The optional background feature uses the existing Violet SDK system channel.
+See [BACKGROUND.md](BACKGROUND.md) for the OS dependency and exercise steps.
 
 The exact dependency revisions are in [DEPENDENCIES.json](DEPENDENCIES.json).
 Prepare clean checkouts of libsignal, Rune and a VioletOS repository

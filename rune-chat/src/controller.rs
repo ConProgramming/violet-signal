@@ -61,6 +61,31 @@ impl<E: ChatEngine> ChatController<E> {
     pub fn engine_mut(&mut self) -> &mut E {
         &mut self.engine
     }
+    pub fn configure_background(
+        &mut self,
+        available: bool,
+        active: bool,
+        notice: Option<&'static str>,
+    ) {
+        self.rt.update(|state, tx| {
+            tx.instant();
+            state.background_available = available;
+            state.background_active = active;
+            state.background_notice = notice;
+        });
+        self.dirty = true;
+    }
+    pub fn take_background_requested(&mut self) -> bool {
+        std::mem::take(&mut self.rt.state.background_requested)
+    }
+    /// Return just the engine to the app. Rune's private retained view and
+    /// drafts are discarded, so the hidden loop has no UI or semantic view.
+    pub fn into_background_engine(mut self) -> E {
+        self.cancel_touch();
+        self.rt.state.purge_private_view();
+        self.engine
+    }
+
     pub fn refresh_from_engine(&mut self) {
         crate::refresh(&mut self.rt, &self.engine);
         self.dirty = true;
@@ -363,6 +388,37 @@ mod tests {
             t_us: *ts,
         });
         draw(controller, pixels);
+    }
+    #[test]
+    fn background_control_requires_runtime_support_and_does_not_expose_messages() {
+        let mut engine = AsyncEngine::new();
+        engine.status = BackendStatus::Ready;
+        engine.complete(7);
+        let mut controller = ChatController::new(engine, "signal", None);
+        let mut pixels = vec![0; W as usize * H as usize];
+        let mut ts = 0;
+        draw(&mut controller, &mut pixels);
+        assert!(controller.rt.find("signal.control.background").is_none());
+        controller.configure_background(true, false, None);
+        tap(
+            &mut controller,
+            &mut pixels,
+            "signal.control.background",
+            &mut ts,
+        );
+        assert!(controller.take_background_requested());
+        assert!(!controller.take_background_requested());
+        controller.configure_background(
+            true,
+            true,
+            Some("Background sync stays active while unlocked"),
+        );
+        draw(&mut controller, &mut pixels);
+        let semantics = controller.semantic_json();
+        assert!(semantics.contains("Stop background sync"));
+        assert!(!semantics.contains("Private contact"));
+        let retained = controller.into_background_engine();
+        assert_eq!(retained.data.conversations[0].id, 7);
     }
     #[test]
     fn controller_resolves_only_active_request_and_protects_private_fields() {

@@ -322,6 +322,62 @@ impl ProductionEngine {
         Ok(())
     }
 
+    /// Preserve only the authorized message store and transport. Restored
+    /// history, contact names, drafts and UI projections are not needed while
+    /// the app is behind another app.
+    pub fn hide_for_background(&mut self) {
+        self.clear_preview();
+        self.projection = Projection::empty();
+        self.history = None;
+        self.history_focus = None;
+        self.navigation = None;
+        self.resolving = false;
+    }
+
+    pub fn restore_foreground(&mut self) -> Result<(), String> {
+        let account = load_account()?;
+        let target = signal_live_messages::parse_recipient(account.aci())
+            .map_err(|error| error.to_string())?;
+        if target != self.own_target {
+            return Err("Linked account changed".into());
+        }
+        self.history = open_completed_history(&account)?;
+        self.refresh_projection()
+    }
+
+    pub fn network_available_for_background(&self) -> bool {
+        self.network
+            .as_ref()
+            .is_some_and(|network| !network.is_finished())
+            && !matches!(
+                self.status,
+                BackendStatus::Unavailable | BackendStatus::Error
+            )
+    }
+
+    /// Service only backend status while hidden. Inbound confirmations and
+    /// the durable outbox are handled by the same network worker and store
+    /// as foreground. Do not instantiate a contact/message UI snapshot.
+    pub fn poll_background(&mut self) -> bool {
+        let Some(network) = &self.network else {
+            return false;
+        };
+        let mut received = false;
+        while let Ok(event) = network.events.try_recv() {
+            match event {
+                Event::Status(status) => self.status = status,
+                Event::Received => received = true,
+                Event::Changed | Event::Navigation(_) => {}
+            }
+        }
+        if received {
+            // Native Violet notification. No sender, body, group name,
+            // attachment, or account identifier leaves Signal.
+            let _ = violet::sys("notify Signal has new activity");
+        }
+        self.network_available_for_background()
+    }
+
     fn clear_preview(&mut self) {
         if let Some(mut old) = self.preview.take() {
             old.clear();
@@ -788,6 +844,111 @@ mod tests {
         );
         assert!(projection.snapshot.conversations[0].can_retry);
         assert_eq!(projection.retry_jobs.get(&7), Some(&12));
+    }
+
+    #[test]
+    fn hidden_backend_receives_and_preserves_outbox_without_rebuilding_private_ui() {
+        use signal_live_messages::ReceiveOutcome;
+        let root = std::env::temp_dir().join(format!(
+            "violet-signal-background-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let key = [0x42; 32];
+        let alice = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        let mut bob = fixture::open_host(&root, Peer::Bob, &key).unwrap();
+        let target = bob.own_aci();
+        let mut engine = ProductionEngine {
+            own_target: alice.own_aci(),
+            store: Arc::new(Mutex::new(alice)),
+            projection: Projection::empty(),
+            network: None,
+            status: BackendStatus::Offline,
+            resolving: false,
+            navigation: None,
+            zone: "UTC0",
+            preview: None,
+            history: None,
+            history_focus: None,
+        };
+        engine.refresh_projection().unwrap();
+        let Outcome::Open(id) = engine.open_target(target, Some("Synthetic peer")).unwrap() else {
+            panic!("Expected an opened conversation");
+        };
+        engine
+            .dispatch(&Intent::Send {
+                conversation: id,
+                text: "Synthetic pending outbox".into(),
+            })
+            .unwrap();
+        let chat = ChatController::new(engine, "sigchatproof", Some(id));
+        let mut engine = chat.into_background_engine();
+        engine.hide_for_background();
+        assert!(engine.snapshot().conversations.is_empty());
+        assert!(engine.contacts().is_empty());
+        // A transport must actually be present to remain in the hidden loop.
+        assert!(!engine.poll_background());
+
+        // Drive the real protocol/store independently just as the retained
+        // network worker does. No production account or service is accessed.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut store = engine.store.lock().unwrap();
+        let own = store.own_aci();
+        let ts = Timestamp::from_epoch_millis(1734300000000);
+        bob.queue_text(own, "Synthetic incoming while hidden", ts)
+            .unwrap();
+        let job = bob.next_queued().unwrap().unwrap();
+        let outgoing = rt
+            .block_on(bob.prepare_queued(job.id, &[fixture::bundle(&store).unwrap()]))
+            .unwrap();
+        let raw = fixture::envelope(&bob, &store, &job, &outgoing[0], 0x38);
+        assert!(matches!(
+            rt.block_on(store.receive(&raw, ts)).unwrap(),
+            ReceiveOutcome::Message(_)
+        ));
+        assert_eq!(
+            rt.block_on(store.receive(&raw, ts)).unwrap(),
+            ReceiveOutcome::Duplicate
+        );
+        assert!(
+            store
+                .queued()
+                .unwrap()
+                .iter()
+                .any(|item| item.kind == QueueKind::Text && item.target == target)
+        );
+        drop(store);
+        assert!(engine.snapshot().conversations.is_empty());
+        engine.refresh_projection().unwrap();
+        let snapshot = engine.snapshot();
+        assert!(
+            snapshot
+                .conversations
+                .iter()
+                .flat_map(|thread| &thread.messages)
+                .any(|message| message.text == "Synthetic incoming while hidden")
+        );
+        drop(engine);
+        let reopened = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        assert!(
+            reopened
+                .messages()
+                .unwrap()
+                .iter()
+                .any(|message| message.body == "Synthetic incoming while hidden")
+        );
+        assert!(
+            reopened
+                .queued()
+                .unwrap()
+                .iter()
+                .any(|item| item.kind == QueueKind::Text)
+        );
+        drop(reopened);
+        drop(bob);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub enum Command {
 pub enum Event {
     Status(BackendStatus),
     Changed,
+    // Emitted after committed incoming direct text or authenticated group promotion.
     Received,
     Navigation(Result<u64, String>),
 }
@@ -257,7 +258,11 @@ async fn online(
                             // receive commits protocol state, deduplication and
                             // the encrypted history before the server is ACKed.
                             if envelope.ack().is_err() { return true; }
-                            changed(events);
+                            if matches!(outcome, ReceiveOutcome::Message(_)) {
+                                let _ = events.send(Event::Received);
+                            } else {
+                                changed(events);
+                            }
                             if matches!(outcome, ReceiveOutcome::ContactSync(_)) {
                                 match download_contacts(connection, store).await {
                                     Ok(()) => changed(events),

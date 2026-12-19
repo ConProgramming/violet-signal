@@ -121,7 +121,7 @@ pub fn bundle(store: &MessageStore) -> Result<RecipientDevice> {
     )?;
     RecipientDevice::from_bundle(bundle)
 }
-fn envelope(
+pub fn envelope(
     sender: &MessageStore,
     recipient: &MessageStore,
     job: &OutboxItem,

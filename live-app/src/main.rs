@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 mod account_store;
+mod background_session;
 mod history_worker;
 mod network_worker;
 mod media_import;
@@ -9,6 +10,7 @@ mod ui;
 mod vault;
 
 use account_store::{AccountStore, Status};
+use background_session::Status as BackgroundStatus;
 use production_chat::ProductionEngine;
 use qrcodegen::{QrCode, QrCodeEcc};
 use signal_history_transfer::restore::{RestoreOutcome, RestoreProgress};
@@ -314,6 +316,12 @@ struct App {
     chat: Option<ChatController<ProductionEngine>>,
     chat_attempted: bool,
     chat_permission: bool,
+    // A warm engine exists only after an explicit trusted OS grant. The
+    // foreground Rune controller is destroyed on every focus loss.
+    background: Option<ProductionEngine>,
+    background_pending: bool,
+    background_status: BackgroundStatus,
+    background_checked: Instant,
     dirty: bool,
 }
 
@@ -329,6 +337,10 @@ impl App {
             chat: None,
             chat_attempted: false,
             chat_permission: false,
+            background: None,
+            background_pending: false,
+            background_status: BackgroundStatus::Unsupported,
+            background_checked: Instant::now(),
             dirty: true,
         }
     }
@@ -386,7 +398,34 @@ impl App {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
+        if !self.foreground && self.background.is_some() {
+            if !background_session::status().permits_background()
+                || !self
+                    .background
+                    .as_mut()
+                    .is_some_and(ProductionEngine::poll_background)
+            {
+                // No hidden vault reopen or private UI restoration. Exit
+                // entirely on an expired/revoked/failed warm session.
+                drop(self.background.take());
+                return false;
+            }
+        }
+        if self.foreground && self.background_pending {
+            self.finish_background_prompt();
+        }
+        if self.foreground
+            && self.chat.is_some()
+            && self.background_status.permits_background()
+            && self.background_checked.elapsed() >= Duration::from_secs(1)
+        {
+            let status = background_session::status();
+            self.background_checked = Instant::now();
+            if status != self.background_status {
+                self.set_background_status(status);
+            }
+        }
         if self
             .retiring
             .as_ref()
@@ -420,10 +459,131 @@ impl App {
             && self.worker.is_none()
             && self.retiring.is_none()
             && !self.chat_permission
+            && !self.background_pending
             && matches!(self.view, View::Linked { .. })
         {
             self.open_chat();
         }
+        true
+    }
+
+    fn set_background_status(&mut self, status: BackgroundStatus) {
+        self.background_status = status;
+        self.background_checked = Instant::now();
+        if let Some(chat) = &mut self.chat {
+            chat.configure_background(
+                status.available(),
+                status.permits_background(),
+                status.notice(),
+            );
+            self.dirty = true;
+        }
+    }
+
+    fn attach_chat(&mut self, engine: ProductionEngine) {
+        self.chat = Some(ChatController::new(engine, "signal", None));
+        self.set_background_status(self.background_status);
+        self.pressed = None;
+        self.dirty = true;
+    }
+
+    fn request_background(&mut self) {
+        if !self.foreground || self.background_pending {
+            return;
+        }
+        let status = background_session::status();
+        if status.permits_background() {
+            self.set_background_status(background_session::stop());
+            return;
+        }
+        if !status.available() {
+            self.set_background_status(status);
+            return;
+        }
+        if !self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.engine().network_available_for_background())
+        {
+            if let Some(chat) = &mut self.chat {
+                chat.configure_background(
+                    true,
+                    false,
+                    Some("Reconnect Signal before enabling background sync."),
+                );
+            }
+            return;
+        }
+        match background_session::request() {
+            BackgroundStatus::Pending => {
+                // The trusted permission sheet must never cover an app that
+                // retains a cleartext UI or an unapproved warm transport.
+                if let Some(chat) = self.chat.take() {
+                    drop(chat.into_background_engine());
+                }
+                self.background_pending = true;
+                self.set_view(View::Checking);
+            }
+            status => self.set_background_status(status),
+        }
+    }
+
+    fn finish_background_prompt(&mut self) {
+        if !self.background_pending || !self.foreground {
+            return;
+        }
+        let status = match background_session::status() {
+            BackgroundStatus::Pending => return,
+            BackgroundStatus::Approved | BackgroundStatus::Denied => background_session::request(),
+            status => status,
+        };
+        if status == BackgroundStatus::Pending {
+            return;
+        }
+        self.background_pending = false;
+        self.set_background_status(status);
+        self.set_view(local_status());
+    }
+
+    fn move_hidden(&mut self) -> bool {
+        self.foreground = false;
+        self.pressed = None;
+        self.stop_worker();
+        if let Some(chat) = self.chat.take() {
+            let status = background_session::status();
+            let mut engine = chat.into_background_engine();
+            if status.permits_background() {
+                engine.hide_for_background();
+                if !engine.poll_background() {
+                    return false;
+                }
+                self.background = Some(engine);
+            } else {
+                drop(engine);
+            }
+            self.set_background_status(status);
+        }
+        self.set_view(View::Hidden);
+        true
+    }
+
+    fn restore_chat(&mut self) -> bool {
+        let Some(mut engine) = self.background.take() else {
+            return false;
+        };
+        let status = background_session::status();
+        if status.permits_background() && engine.restore_foreground().is_ok() {
+            self.set_background_status(status);
+            self.attach_chat(engine);
+            return true;
+        }
+        drop(engine);
+        if status.permits_background() {
+            self.set_background_status(background_session::stop());
+        } else {
+            self.set_background_status(status);
+        }
+        false
     }
 
     fn open_chat(&mut self) {
@@ -455,11 +615,30 @@ impl App {
         };
         match ProductionEngine::open(allowed) {
             Ok(engine) => {
-                self.chat = Some(ChatController::new(engine, "signal", None));
-                self.pressed = None;
-                self.dirty = true;
+                let status = background_session::status();
+                // Preserve a denial/busy explanation through the foreground
+                // credential reopen after the trusted permission sheet.
+                if !matches!(
+                    self.background_status,
+                    BackgroundStatus::Denied | BackgroundStatus::Busy
+                ) || status.permits_background()
+                    || !status.available()
+                {
+                    self.set_background_status(status);
+                }
+                if self.background_status.permits_background()
+                    && !engine.network_available_for_background()
+                {
+                    self.set_background_status(background_session::stop());
+                }
+                self.attach_chat(engine);
             }
-            Err(_) => self.set_view(View::ChatUnavailable),
+            Err(_) => {
+                if background_session::status().permits_background() {
+                    self.set_background_status(background_session::stop());
+                }
+                self.set_view(View::ChatUnavailable);
+            }
         }
     }
 
@@ -510,22 +689,20 @@ impl App {
         match (event.kind, event.value) {
             (device::LIFECYCLE, device::QUIT) => return false,
             (device::LIFECYCLE, device::FOCUS_LOST) => {
-                self.foreground = false;
-                self.pressed = None;
-                self.stop_worker();
-                if let Some(mut chat) = self.chat.take() {
-                    chat.input(ChatInput::Focus(false));
-                    // The real backend drops the decrypted message store and
-                    // ends its network worker before a later focus can reopen it.
-                    drop(chat);
+                if !self.move_hidden() {
+                    return false;
                 }
-                self.set_view(View::Hidden);
             }
             (device::LIFECYCLE, device::FOCUS_GAINED) => {
                 let previously_hidden = !self.foreground;
                 self.foreground = true;
                 if previously_hidden {
-                    if self.chat_permission {
+                    if self.restore_chat() {
+                        return true;
+                    }
+                    if self.background_pending {
+                        self.finish_background_prompt();
+                    } else if self.chat_permission {
                         self.chat_permission = false;
                         self.set_view(local_status());
                     } else if let Some(intent) = self.permission {
@@ -618,12 +795,28 @@ fn main() -> std::io::Result<()> {
     let events = device::events()?;
     let mut app = App::new();
     loop {
-        app.tick();
-        if let Some(chat) = app.chat.as_mut() {
+        if !app.tick() {
+            break;
+        }
+        if !app.foreground || app.background_pending {
+            if app.dirty {
+                canvas.px.fill(0);
+                app.dirty = false;
+            }
+        } else if let Some(chat) = app.chat.as_mut() {
             let updated = chat.tick();
+            if chat.take_background_requested() {
+                app.request_background();
+                continue;
+            }
             if app.dirty || updated {
                 if chat.render_pixels(&mut canvas.px[..]).is_err() {
-                    app.chat = None;
+                    if let Some(chat) = app.chat.take() {
+                        drop(chat.into_background_engine());
+                    }
+                    if app.background_status.permits_background() {
+                        app.set_background_status(background_session::stop());
+                    }
                     app.set_view(View::ChatUnavailable);
                     continue;
                 }
@@ -632,9 +825,9 @@ fn main() -> std::io::Result<()> {
                 app.dirty = false;
             }
             if chat.exit_requested() {
-                app.chat = None;
-                app.foreground = false;
-                app.set_view(View::Hidden);
+                if !app.move_hidden() {
+                    break;
+                }
                 device::home();
             }
         } else if app.dirty {
@@ -647,7 +840,11 @@ fn main() -> std::io::Result<()> {
             chat.next_wake()
                 .unwrap_or(Duration::from_millis(150))
                 .min(Duration::from_millis(150))
-        } else if app.worker.is_some() || app.retiring.is_some() {
+        } else if app.worker.is_some()
+            || app.retiring.is_some()
+            || app.background.is_some()
+            || app.background_pending
+        {
             Duration::from_millis(150)
         } else {
             Duration::from_secs(3600)
