@@ -149,7 +149,7 @@ impl Drop for AttachmentPreview {
 }
 
 /// Locally selected file metadata. Rendered privately; never used as a semantic label.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ComposeAttachment {
     pub conversation: u64,
     pub name: String,
