@@ -1834,6 +1834,17 @@ fn outbound_file_upload_recovers_before_real_ratchet_and_decrypts_on_recipient()
         assert_eq!(job.id, id);
         assert_eq!(job.kind, QueueKind::Text);
         assert_eq!(job.state, Delivery::Pending);
+        let (sequence, mut state) = alice.load().unwrap();
+        update_receipt(
+            &mut state,
+            alice.own_aci(),
+            target,
+            &[stamp],
+            Delivery::Delivered,
+        )
+        .unwrap();
+        alice.commit(sequence, &state).unwrap();
+        assert_eq!(alice.messages().unwrap()[0].state, Delivery::Pending);
         let own = alice.attachment_views().unwrap();
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].state, AttachmentState::Downloaded);

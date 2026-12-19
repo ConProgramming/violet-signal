@@ -2417,19 +2417,25 @@ fn update_receipt(
     for (job, state) in group_jobs {
         s.set_state(job, state)?;
     }
-    // A not-yet-located attachment has never entered the recipient ratchet.
-    // Even a receipt with a matching timestamp must not claim it was sent.
-    let uploading: BTreeSet<_> = s
+    // An unlocated or newly promoted attachment has not entered the recipient
+    // ratchet. A receipt guessing its timestamp cannot confirm a send.
+    let unsent_media: BTreeSet<_> = s
         .outbox
         .iter()
-        .filter(|job| job.kind == QueueKind::MediaUpload)
+        .filter(|job| {
+            job.kind == QueueKind::MediaUpload
+                || (matches!(job.kind, QueueKind::Text | QueueKind::Sync)
+                    && job.state == Delivery::Pending
+                    && !job.prepared_complete
+                    && job.message.is_some_and(|id| s.raw_content.contains_key(&id)))
+        })
         .filter_map(|job| job.message)
         .collect();
     for row in s.messages.iter_mut().filter(|row| {
         row.outgoing
             && row.peer == source
             && timestamps.contains(&row.timestamp)
-            && !uploading.contains(&row.id)
+            && !unsent_media.contains(&row.id)
     }) {
         row.state = row.state.max(delivery);
     }
