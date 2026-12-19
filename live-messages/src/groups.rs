@@ -541,7 +541,7 @@ impl MessageStore {
                 remove.insert(id);
                 continue;
             }
-            let data = payload(&group, &body, timestamp, &self.account.profile);
+            let data = payload(&group, &body, timestamp, &self.account.profile[..]);
             if members.is_empty() {
                 s.add_queue(
                     self.account.aci,
