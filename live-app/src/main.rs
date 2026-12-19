@@ -35,6 +35,9 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(60);
+// Renew before the OS ten-minute watchdog ends, only while this exact
+// already authorized app still has a healthy transport and trusted lease.
+const BACKGROUND_RENEWAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy)]
 enum Intent {
@@ -322,6 +325,7 @@ struct App {
     background_pending: bool,
     background_status: BackgroundStatus,
     background_checked: Instant,
+    background_renewed: Instant,
     dirty: bool,
 }
 
@@ -341,6 +345,7 @@ impl App {
             background_pending: false,
             background_status: BackgroundStatus::Unsupported,
             background_checked: Instant::now(),
+            background_renewed: Instant::now(),
             dirty: true,
         }
     }
@@ -400,7 +405,11 @@ impl App {
 
     fn tick(&mut self) -> bool {
         if !self.foreground && self.background.is_some() {
-            if !background_session::status().permits_background()
+            if !self
+                .background
+                .as_ref()
+                .is_some_and(ProductionEngine::network_available_for_background)
+                || !self.check_background_lease().permits_background()
                 || !self
                     .background
                     .as_mut()
@@ -420,7 +429,15 @@ impl App {
             && self.background_status.permits_background()
             && self.background_checked.elapsed() >= Duration::from_secs(1)
         {
-            let status = background_session::status();
+            let status = if self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.engine().network_available_for_background())
+            {
+                self.check_background_lease()
+            } else {
+                background_session::stop()
+            };
             self.background_checked = Instant::now();
             if status != self.background_status {
                 self.set_background_status(status);
@@ -467,7 +484,23 @@ impl App {
         true
     }
 
+    fn check_background_lease(&mut self) -> BackgroundStatus {
+        let status = background_session::status();
+        if status.permits_background() && self.background_renewed.elapsed() >= BACKGROUND_RENEWAL {
+            let renewed = background_session::renew();
+            if renewed.permits_background() {
+                self.background_renewed = Instant::now();
+            }
+            renewed
+        } else {
+            status
+        }
+    }
+
     fn set_background_status(&mut self, status: BackgroundStatus) {
+        if status.permits_background() && !self.background_status.permits_background() {
+            self.background_renewed = Instant::now();
+        }
         self.background_status = status;
         self.background_checked = Instant::now();
         if let Some(chat) = &mut self.chat {

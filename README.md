@@ -26,8 +26,9 @@ receipts use the existing Violet app and encrypted Storage interfaces.
   continue the existing connection, encrypted message sync and durable outbox
   processing while behind another app. A content-free native notification
   reports incoming activity.
-- Each session expires after ten minutes and ends immediately on screen lock,
-  sleep, trusted overlays, memory pressure or loss of authorization. The app
+- The same active session may renew its ten-minute watchdog while healthy,
+  awake and unlocked. It ends immediately on screen lock, sleep, trusted
+  overlays, memory pressure or loss of authorization. The app
   discards its Rune view when hidden and never reopens its vault in the
   background. Older runtimes use foreground-only messaging.
 - Normal in-place upgrades require trusted installer and credential migration

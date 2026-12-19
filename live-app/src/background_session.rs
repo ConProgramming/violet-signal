@@ -36,9 +36,7 @@ impl Status {
 
     pub fn notice(self) -> Option<&'static str> {
         match self {
-            Self::Active => {
-                Some("Background sync stays active while awake and unlocked, for up to 10 minutes.")
-            }
+            Self::Active => Some("Background sync stays active while awake and unlocked."),
             Self::Denied => Some("Background sync was not approved."),
             Self::Busy => Some("A background session is already in use."),
             Self::Unsupported => Some("Background sync is unavailable on this Violet version."),
@@ -52,6 +50,9 @@ pub fn status() -> Status {
 }
 pub fn request() -> Status {
     Status::parse(&violet::sys("background-session request"))
+}
+pub fn renew() -> Status {
+    Status::parse(&violet::sys("background-session renew"))
 }
 pub fn stop() -> Status {
     Status::parse(&violet::sys("background-session stop"))
