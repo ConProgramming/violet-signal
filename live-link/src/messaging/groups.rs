@@ -263,6 +263,14 @@ fn lower_hex(bytes: &[u8]) -> String {
     output
 }
 
+fn group_http_error(status: StatusCode) -> MessagingError {
+    match status.as_u16() {
+        403 | 404 => MessagingError::NotFound,
+        408 | 425 | 429 | 500..=599 => MessagingError::Network,
+        _ => MessagingError::Rejected,
+    }
+}
+
 impl MessagingConnection {
     /// Fetch current membership with a day-bound zkgroup credential from the
     /// authenticated chat connection and a fixed pinned storage origin.
@@ -294,7 +302,7 @@ impl MessagingConnection {
             .await
             .map_err(|_| MessagingError::Network)?;
         if response.status != StatusCode::OK {
-            return Err(MessagingError::Rejected);
+            return Err(group_http_error(response.status));
         }
         let body = Zeroizing::new(response.body.ok_or(MessagingError::Rejected)?.to_vec());
         if body.len() > MAX_GROUP_RESPONSE {
@@ -343,8 +351,7 @@ impl MessagingConnection {
         .map_err(|_| MessagingError::Network)?;
         match parts.status.as_u16() {
             200 => decode_snapshot(master_key, &body),
-            403 | 404 => Err(MessagingError::NotFound),
-            _ => Err(MessagingError::Rejected),
+            _ => Err(group_http_error(parts.status)),
         }
     }
 }
@@ -359,6 +366,24 @@ mod tests {
     }
     fn pni(n: u8) -> Pni {
         Pni::from(uuid::Uuid::from_bytes([n; 16]))
+    }
+
+    #[test]
+    fn group_service_transient_errors_keep_pending_group_work() {
+        for status in [408, 425, 429, 500, 503] {
+            assert!(matches!(
+                group_http_error(StatusCode::from_u16(status).unwrap()),
+                MessagingError::Network
+            ));
+        }
+        assert!(matches!(
+            group_http_error(StatusCode::FORBIDDEN),
+            MessagingError::NotFound
+        ));
+        assert!(matches!(
+            group_http_error(StatusCode::UNAUTHORIZED),
+            MessagingError::Rejected
+        ));
     }
 
     #[test]
