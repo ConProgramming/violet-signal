@@ -15,8 +15,9 @@ revisions. Pending invitees and banned members are never send destinations.
   The group only appears as a conversation after authenticated service state
   establishes membership. A known current member must have joined by the
   message revision before text becomes visible. If current state cannot
-  verify an older sender or revision, the event remains protected and
-  unprojected. Legitimate historical messages from departed members require
+  verify an older sender or revision, the original encrypted envelope remains
+  protected and unprojected. Decrypted text is discarded when the current
+  group service state refuses authorization. Legitimate historical messages from departed members require
   historical group-state verification.
 - Group title, opaque identifier, member roster and waiting messages are
   encrypted with the existing local message key. Typed group records occupy

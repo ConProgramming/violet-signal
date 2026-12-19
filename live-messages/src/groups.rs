@@ -135,7 +135,7 @@ struct PendingReceive {
     sealed: bool,
     timestamp: u64,
     body: Option<String>,
-    content: SecretBytes,
+    raw_envelope: SecretBytes,
 }
 
 impl Drop for PendingReceive {
@@ -249,7 +249,6 @@ pub(super) fn receive_group(
     sealed: bool,
     timestamp: u64,
     data: &wire::DataMessage,
-    padded: &[u8],
     raw_envelope: &[u8],
 ) -> Result<ReceiveOutcome> {
     let Ok(ctx) = context(data.group.as_deref().ok_or(Error::Invalid)?) else {
@@ -275,7 +274,6 @@ pub(super) fn receive_group(
     } else {
         None
     };
-    let content = if body.is_some() { padded } else { raw_envelope };
     add(
         s,
         RECEIVE,
@@ -288,7 +286,7 @@ pub(super) fn receive_group(
             sealed,
             timestamp,
             body,
-            content: SecretBytes(content.to_vec()),
+            raw_envelope: SecretBytes(raw_envelope.to_vec()),
         },
     )?;
     Ok(ReceiveOutcome::Sync)
@@ -460,7 +458,7 @@ impl MessageStore {
                     && group.member(&job.sender, job.revision)
                 {
                     let before = s.messages.len();
-                    let row = group_message(
+                    group_message(
                         &mut s,
                         &job.group_id,
                         &job.sender,
@@ -474,9 +472,6 @@ impl MessageStore {
                             Delivery::Delivered
                         },
                     )?;
-                    s.raw_content
-                        .entry(row)
-                        .or_insert_with(|| SecretBytes(job.content.0.clone()));
                     if !job.outgoing && s.messages.len() > before {
                         promoted += 1;
                     }
@@ -498,12 +493,20 @@ impl MessageStore {
                     }
                 } else {
                     // Current snapshot cannot authorize this historical
-                    // sender or revision. Keep the authenticated content
-                    // encrypted, never guess historical membership.
-                    s.retain_unknown("unsupported-group".into(), job.timestamp, &job.content.0)?;
+                    // sender or revision. Retain only the original wire
+                    // envelope, with no durable decrypted text or content.
+                    s.retain_unknown(
+                        "unsupported-group".into(),
+                        job.timestamp,
+                        &job.raw_envelope.0,
+                    )?;
                 }
             } else {
-                s.retain_unknown("unsupported-group".into(), job.timestamp, &job.content.0)?;
+                s.retain_unknown(
+                    "unsupported-group".into(),
+                    job.timestamp,
+                    &job.raw_envelope.0,
+                )?;
             }
             remove.insert(id);
         }
@@ -595,7 +598,7 @@ impl MessageStore {
                 RECEIVE => {
                     let job = decode::<PendingReceive>(record)?;
                     if job.group_id == *id {
-                        withheld.push((job.timestamp, SecretBytes(job.content.0.clone())));
+                        withheld.push((job.timestamp, SecretBytes(job.raw_envelope.0.clone())));
                         remove.insert(record._id);
                     }
                 }

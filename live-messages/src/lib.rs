@@ -1786,7 +1786,7 @@ impl MessageStore {
             }
             if data.group.is_some() {
                 return groups::receive_group(s, source, source_device, false, sealed, timestamp,
-                    data, padded, raw_envelope);
+                    data, raw_envelope);
             }
             if data.view_once == Some(true) || data.expire_timer.unwrap_or_default() != 0 {
                 return s.retain_unknown(source.service_id_string(), timestamp, raw_envelope);
@@ -1857,7 +1857,7 @@ impl MessageStore {
                     if data.group.is_some() {
                         let stamp = sent.timestamp.or(data.timestamp).unwrap_or_default();
                         return groups::receive_group(s, source, source_device, true, false, stamp,
-                            data, padded, raw_envelope);
+                            data, raw_envelope);
                     }
                     let target = wire::service_id(
                         sent.destination.as_deref(),
