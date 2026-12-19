@@ -5,9 +5,11 @@ mod attachments;
 mod groups;
 pub use groups::{GroupConversationView, GroupFetchJob, GroupId, GroupMemberState, GroupState};
 mod contacts;
+mod outbound_media;
 pub use attachments::{
     AttachmentData, AttachmentId, AttachmentJob, AttachmentKind, AttachmentState, AttachmentView,
 };
+pub use outbound_media::{MAX_OUTBOUND_MEDIA_BYTES, MediaUpload, valid_outbound_metadata};
 #[cfg(feature = "fixture")]
 pub mod fixture;
 mod protocol_store;
@@ -231,6 +233,7 @@ pub enum QueueKind {
     Sync,
     Receipt,
     GroupText,
+    MediaUpload,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -799,6 +802,7 @@ impl MessageStore {
             }
             store.commit(0, &Journal::new(&store.account)?)?;
         }
+        store.recover_outbound_uploads()?;
         Ok(store)
     }
     fn vault(&self) -> Vault<'_> {
@@ -1020,7 +1024,10 @@ impl MessageStore {
             .1
             .outbox
             .iter()
-            .find(|q| matches!(q.state, Delivery::Pending | Delivery::Ready))
+            .find(|q| {
+                q.kind != QueueKind::MediaUpload
+                    && matches!(q.state, Delivery::Pending | Delivery::Ready)
+            })
             .map(Queued::view)
             .transpose()
     }
@@ -1248,6 +1255,9 @@ impl MessageStore {
             .position(|q| q.id == id)
             .ok_or(Error::State)?;
         let q = &state.outbox[idx];
+        if q.kind == QueueKind::MediaUpload {
+            return Err(Error::State);
+        }
         if !matches!(q.state, Delivery::Pending | Delivery::Ready) {
             return Err(Error::State);
         }
@@ -1421,7 +1431,7 @@ impl MessageStore {
     pub fn mark_attempted(&mut self, id: u64) -> Result<()> {
         let (seq, mut s) = self.load()?;
         let q = s.outbox.iter().find(|q| q.id == id).ok_or(Error::State)?;
-        if q.state != Delivery::Ready || !q.prepared_complete {
+        if q.kind == QueueKind::MediaUpload || q.state != Delivery::Ready || !q.prepared_complete {
             return Err(Error::State);
         }
         s.set_state(id, Delivery::Uncertain)?;
@@ -1430,6 +1440,11 @@ impl MessageStore {
     pub fn retry(&mut self, id: u64) -> Result<()> {
         let (seq, mut s) = self.load()?;
         let q = s.outbox.iter().find(|q| q.id == id).ok_or(Error::State)?;
+        if q.kind == QueueKind::MediaUpload
+            && !matches!(q.state, Delivery::Paused | Delivery::Failed)
+        {
+            return Err(Error::State);
+        }
         let retry = if q.prepared_complete {
             Delivery::Ready
         } else {
@@ -2324,6 +2339,9 @@ fn apply_delete(
 }
 fn submit_in(s: &mut Journal, id: u64, own: ServiceId) -> Result<()> {
     let q = s.outbox.iter().find(|q| q.id == id).ok_or(Error::State)?;
+    if q.kind == QueueKind::MediaUpload {
+        return Err(Error::State);
+    }
     if q.state >= Delivery::Submitted {
         return Ok(());
     }

@@ -2,6 +2,7 @@
 mod account_store;
 mod history_worker;
 mod network_worker;
+mod media_import;
 mod production_chat;
 mod ui;
 #[path = "../../store-lab/src/vault.rs"]

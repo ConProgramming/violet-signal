@@ -90,8 +90,14 @@ impl ChatEngine for EncryptedLabEngine {
             }
             Intent::Refresh => self.store.view(),
             Intent::DownloadAttachment { .. }
+            | Intent::DiscardUpload { .. }
             | Intent::OpenAttachment { .. }
-            | Intent::CloseAttachment => return Err("The local lab has no attachments".into()),
+            | Intent::CloseAttachment
+            | Intent::AttachImported { .. }
+            | Intent::RemoveImported { .. }
+            | Intent::SendAttachment { .. } => {
+                return Err("The local lab has no attachments".into());
+            }
             Intent::MarkRead { conversation } => {
                 self.check(*conversation)?;
                 return Ok(Outcome::Updated);

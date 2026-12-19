@@ -97,6 +97,9 @@ pub enum AttachmentState {
     Downloaded,
     Failed,
     Unavailable,
+    OutboundQueued,
+    Uploading,
+    UploadFailed,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
@@ -145,6 +148,19 @@ impl Drop for AttachmentPreview {
     }
 }
 
+/// Locally selected file metadata. Rendered privately; never used as a semantic label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeAttachment {
+    pub conversation: u64,
+    pub name: String,
+    pub size: u32,
+}
+impl Drop for ComposeAttachment {
+    fn drop(&mut self) {
+        self.name.zeroize();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Intent {
     OpenOrCreate { recipient: String },
@@ -152,9 +168,13 @@ pub enum Intent {
     Refresh,
     MarkRead { conversation: u64 },
     Send { conversation: u64, text: String },
+    AttachImported { conversation: u64 },
+    RemoveImported { conversation: u64 },
+    SendAttachment { conversation: u64, text: String },
     Pause { conversation: u64 },
     Retry { conversation: u64 },
     DownloadAttachment { message: u64, index: u32 },
+    DiscardUpload { message: u64, index: u32 },
     OpenAttachment { message: u64, index: u32 },
     CloseAttachment,
 }
@@ -181,6 +201,12 @@ pub trait ChatEngine {
     }
     fn attachments(&self) -> Vec<Attachment> {
         Vec::new()
+    }
+    fn attachment_conversations(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    fn compose_attachment(&self) -> Option<ComposeAttachment> {
+        None
     }
     fn unsupported_groups(&self) -> usize {
         0
@@ -210,6 +236,8 @@ pub(crate) struct BackendUi {
     pub status: BackendStatus,
     pub contacts: Vec<Contact>,
     pub attachments: Vec<Attachment>,
+    pub attachment_conversations: Vec<u64>,
+    pub compose_attachment: Option<ComposeAttachment>,
     pub attachment_preview: Option<AttachmentPreview>,
     pub unsupported_groups: usize,
     pub can_refresh: bool,
@@ -222,6 +250,8 @@ impl BackendUi {
             status: engine.status(),
             contacts: engine.contacts(),
             attachments: engine.attachments(),
+            attachment_conversations: engine.attachment_conversations(),
+            compose_attachment: engine.compose_attachment(),
             attachment_preview: engine.attachment_preview(),
             unsupported_groups: engine.unsupported_groups(),
             can_refresh: engine.can_refresh(),
@@ -370,8 +400,12 @@ impl ChatEngine for DemoEngine {
             }
             Intent::Refresh => {}
             Intent::DownloadAttachment { .. }
+            | Intent::DiscardUpload { .. }
             | Intent::OpenAttachment { .. }
-            | Intent::CloseAttachment => return Err("The demo has no attachments".into()),
+            | Intent::CloseAttachment
+            | Intent::AttachImported { .. }
+            | Intent::RemoveImported { .. }
+            | Intent::SendAttachment { .. } => return Err("The demo has no attachments".into()),
             Intent::MarkRead { conversation } => self.conversation(*conversation)?.unread = 0,
             Intent::Send { conversation, text } => {
                 let body = text.trim();

@@ -1,5 +1,7 @@
 //! Live authenticated Signal transport for the caller's durable protocol store.
 //! The transport owns only encrypted envelopes and public pre-key operations.
+mod outbound_media;
+pub use outbound_media::UploadedAttachment;
 use crate::{Environment, LinkError, LinkErrorKind, LinkedAccount, network};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, Method, StatusCode};

@@ -1467,3 +1467,177 @@ fn authenticated_direct_media_and_full_text_survive_restart_and_deletion() {
         assert!(!image_path.exists() && !text_path.exists());
     });
 }
+
+#[test]
+fn outbound_file_upload_recovers_before_real_ratchet_and_decrypts_on_recipient() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let alice_fixture = Fixture::new(74, 2, None, trust.public_key, false);
+        let bob_fixture = Fixture::new(75, 3, None, trust.public_key, false);
+        let mut alice = alice_fixture.open();
+        let mut bob = bob_fixture.open();
+        bob.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        let target = bob.own_aci();
+        let clear = b"Synthetic outgoing confidential file fixture";
+        let caption = "Synthetic confidential caption";
+        let id = alice
+            .queue_attachment(
+                target,
+                caption,
+                "synthetic.txt",
+                "text/plain",
+                clear,
+                time(100),
+            )
+            .unwrap();
+        assert!(alice.next_queued().unwrap().is_none());
+        assert_eq!(
+            alice.attachment_views().unwrap()[0].state,
+            AttachmentState::OutboundQueued
+        );
+        assert!(alice.prepare_queued(id, &[]).await.is_err());
+        let upload = alice.begin_media_upload().unwrap().unwrap();
+        assert_eq!(upload.id, id);
+        assert_eq!(
+            alice.attachment_views().unwrap()[0].state,
+            AttachmentState::Uploading
+        );
+        assert!(alice.mark_attempted(id).is_err());
+        assert!(alice.retry(id).is_err());
+        assert!(alice.begin_media_upload().unwrap().is_none());
+        let encrypted = upload.ciphertext;
+        for entry in fs::read_dir(&alice_fixture.root).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!bytes.windows(clear.len()).any(|w| w == clear));
+            assert!(
+                !bytes
+                    .windows(caption.len())
+                    .any(|w| w == caption.as_bytes())
+            );
+        }
+        drop(alice);
+        let mut alice = alice_fixture.open();
+        assert_eq!(alice.outbox_item(id).unwrap().state, Delivery::Paused);
+        assert_eq!(
+            alice.attachment_views().unwrap()[0].state,
+            AttachmentState::UploadFailed
+        );
+        assert!(alice.next_queued().unwrap().is_none());
+        alice.retry(id).unwrap();
+        let resumed = alice.begin_media_upload().unwrap().unwrap();
+        assert_eq!(&*resumed.ciphertext, &*encrypted);
+        alice.fail_media_upload(id).unwrap();
+        assert!(alice.next_queued().unwrap().is_none());
+        alice.retry(id).unwrap();
+        let resumed = alice.begin_media_upload().unwrap().unwrap();
+        assert_eq!(&*resumed.ciphertext, &*encrypted);
+        assert!(
+            alice
+                .finish_media_upload(id, 2, "wrong-storage", time(120))
+                .is_err()
+        );
+        assert!(alice.next_queued().unwrap().is_none());
+        alice
+            .finish_media_upload(id, 3, "synthetic-upload-key", time(120))
+            .unwrap();
+        let job = alice.next_queued().unwrap().unwrap();
+        assert_eq!(job.id, id);
+        assert_eq!(job.kind, QueueKind::Text);
+        assert_eq!(job.state, Delivery::Pending);
+        let own = alice.attachment_views().unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].state, AttachmentState::Downloaded);
+        assert_eq!(&*alice.read_attachment(own[0].id).unwrap().bytes, clear);
+        assert!(alice.begin_media_upload().unwrap().is_none());
+        let prepared = alice
+            .prepare_queued(id, &[bundle(&bob, ServiceIdKind::Aci, true)])
+            .await
+            .unwrap();
+        let incoming = envelope(
+            alice.own_aci(),
+            alice.own_device_id(),
+            target,
+            job.timestamp,
+            &prepared[0],
+            92,
+        );
+        let ReceiveOutcome::Message(message) = bob.receive(&incoming, time(200)).await.unwrap()
+        else {
+            panic!("real encrypted recipient envelope must carry the attachment");
+        };
+        assert_eq!(bob.messages().unwrap()[0].body, caption);
+        let id = AttachmentId { message, index: 0 };
+        bob.request_attachment(id).unwrap();
+        let download = bob.pending_attachment_jobs().unwrap();
+        assert_eq!(download[0].cdn_key.as_deref(), Some("synthetic-upload-key"));
+        let mut tampered = encrypted.to_vec();
+        tampered[16] ^= 1;
+        assert!(bob.apply_attachment_blob(id, &tampered).is_err());
+        bob.apply_attachment_blob(id, &encrypted).unwrap();
+        assert_eq!(&*bob.read_attachment(id).unwrap().bytes, clear);
+    });
+}
+
+#[test]
+fn outbound_note_to_self_is_normal_sync_only_after_upload_ack() {
+    let trust = KeyPair::generate(&mut rng().unwrap());
+    let fixture = Fixture::new(76, 2, None, trust.public_key, false);
+    let mut store = fixture.open();
+    let target = store.own_aci();
+    let id = store
+        .queue_attachment(
+            target,
+            "",
+            "self.txt",
+            "text/plain",
+            b"synthetic",
+            time(100),
+        )
+        .unwrap();
+    assert!(store.next_queued().unwrap().is_none());
+    assert_eq!(store.begin_media_upload().unwrap().unwrap().id, id);
+    store
+        .finish_media_upload(id, 3, "synthetic-self-key", time(110))
+        .unwrap();
+    drop(store);
+    let store = fixture.open();
+    let job = store.next_queued().unwrap().unwrap();
+    assert_eq!(job.id, id);
+    assert_eq!(job.kind, QueueKind::Sync);
+    assert_eq!(
+        store.attachment_views().unwrap()[0].state,
+        AttachmentState::Downloaded
+    );
+}
+
+#[test]
+fn outbound_upload_discard_is_only_available_before_acknowledged_pointer() {
+    let trust = KeyPair::generate(&mut rng().unwrap());
+    let fixture = Fixture::new(77, 2, None, trust.public_key, false);
+    let mut store = fixture.open();
+    let target = store.own_aci();
+    let clear = b"synthetic discard";
+    let queue = store
+        .queue_attachment(target, "", "file.txt", "text/plain", clear, time(100))
+        .unwrap();
+    let attachment = store.attachment_views().unwrap()[0].id;
+    assert_eq!(store.begin_media_upload().unwrap().unwrap().id, queue);
+    assert!(store.discard_media_upload(attachment).is_err());
+    store.fail_media_upload(queue).unwrap();
+    store.discard_media_upload(attachment).unwrap();
+    assert!(store.attachment_views().unwrap().is_empty());
+    assert!(store.queued().unwrap().is_empty());
+    assert!(store.messages().unwrap().is_empty());
+    drop(store);
+    let mut store = fixture.open();
+    let queue = store
+        .queue_attachment(target, "", "file.txt", "text/plain", clear, time(110))
+        .unwrap();
+    let attachment = store.attachment_views().unwrap()[0].id;
+    assert_eq!(store.begin_media_upload().unwrap().unwrap().id, queue);
+    store
+        .finish_media_upload(queue, 3, "synthetic-confirmed", time(120))
+        .unwrap();
+    assert!(store.discard_media_upload(attachment).is_err());
+    assert_eq!(store.next_queued().unwrap().unwrap().kind, QueueKind::Sync);
+}

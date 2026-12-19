@@ -38,6 +38,9 @@ pub enum AttachmentState {
     Downloaded,
     Failed,
     Unavailable,
+    OutboundQueued,
+    Uploading,
+    UploadFailed,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentView {
@@ -139,7 +142,7 @@ pub(crate) fn decrypt(
     let output = Zeroizing::new(unpadded[..size].to_vec());
     Ok(output)
 }
-fn mime(pointer: &wire::AttachmentPointer) -> String {
+pub(super) fn mime(pointer: &wire::AttachmentPointer) -> String {
     let value = pointer
         .content_type
         .as_deref()
@@ -159,7 +162,7 @@ fn mime(pointer: &wire::AttachmentPointer) -> String {
         value.to_ascii_lowercase()
     }
 }
-fn kind(mime: &str) -> AttachmentKind {
+pub(super) fn kind(mime: &str) -> AttachmentKind {
     if mime == LONG_TEXT_MIME {
         AttachmentKind::LongText
     } else if mime.starts_with("image/") {
@@ -174,7 +177,7 @@ fn kind(mime: &str) -> AttachmentKind {
         AttachmentKind::Document
     }
 }
-fn label(pointer: &wire::AttachmentPointer, kind: AttachmentKind) -> String {
+pub(super) fn label(pointer: &wire::AttachmentPointer, kind: AttachmentKind) -> String {
     if kind == AttachmentKind::LongText {
         return "Full message".into();
     }
@@ -250,7 +253,7 @@ fn pointer(state: &Journal, id: AttachmentId) -> Result<wire::AttachmentPointer>
     wire::AttachmentPointer::decode(bytes.as_slice()).map_err(|_| Error::Invalid)
 }
 impl MessageStore {
-    fn media_path(&self, suffix: &str) -> Result<PathBuf> {
+    pub(super) fn media_path(&self, suffix: &str) -> Result<PathBuf> {
         let stem = self
             .paths
             .active
@@ -382,6 +385,7 @@ impl MessageStore {
                 });
             }
         }
+        views.extend(self.outbound_attachment_views_for(state)?);
         Ok(views)
     }
     pub fn request_attachment(&mut self, id: AttachmentId) -> Result<()> {

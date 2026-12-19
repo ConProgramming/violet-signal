@@ -53,8 +53,11 @@ enum Tap {
     Latest,
     MarkRead,
     DownloadAttachment(u64, u32),
+    DiscardUpload(u64, u32),
     OpenAttachment(u64, u32),
     CloseAttachment,
+    AttachImported,
+    RemoveImported,
 }
 
 pub struct ChatState {
@@ -90,6 +93,8 @@ impl ChatState {
                 status: BackendStatus::Ready,
                 contacts: Vec::new(),
                 attachments: Vec::new(),
+                attachment_conversations: Vec::new(),
+                compose_attachment: None,
                 attachment_preview: None,
                 unsupported_groups: 0,
                 can_refresh: false,
@@ -150,10 +155,26 @@ impl ChatState {
         self.active_id()
             .and_then(|id| self.snapshot.conversations.iter().find(|c| c.id == id))
     }
+    fn selected_file(&self) -> Option<&crate::model::ComposeAttachment> {
+        self.backend
+            .compose_attachment
+            .as_ref()
+            .filter(|file| Some(file.conversation) == self.active_id())
+    }
+    fn supports_import(&self) -> bool {
+        self.active_id()
+            .is_some_and(|id| self.backend.attachment_conversations.contains(&id))
+    }
+    fn can_attach(&self) -> bool {
+        self.supports_import()
+            && self.backend.status.actions_allowed()
+            && self.intents.is_empty()
+            && self.backend.compose_attachment.is_none()
+    }
     fn can_send(&self) -> bool {
         self.backend.status.actions_allowed()
             && self.thread().is_some_and(|t| t.can_send)
-            && !self.draft.trim().is_empty()
+            && (!self.draft.trim().is_empty() || self.selected_file().is_some())
             && self.draft.len() <= self.backend.max_text_bytes
             && self.intents.is_empty()
     }
@@ -253,7 +274,7 @@ impl ChatState {
         }
         if self.page == Page::New {
             self.press(Tap::Start, tx);
-        } else {
+        } else if self.selected_file().is_none() {
             self.press(Tap::Send, tx);
         }
     }
@@ -270,7 +291,9 @@ impl ChatState {
         match result {
             Ok(outcome) => {
                 self.error = None;
-                if let Intent::Send { conversation, .. } = intent {
+                if let Intent::Send { conversation, .. }
+                | Intent::SendAttachment { conversation, .. } = intent
+                {
                     if self.active_id() == Some(*conversation) {
                         self.draft.clear();
                         self.draft_cursor = 0;
@@ -305,7 +328,13 @@ impl ChatState {
             }
             Err(_) => {
                 self.awaiting_navigation = false;
-                self.error = Some("Action could not finish. Please try again.");
+                self.error = Some(match intent {
+                    Intent::AttachImported { .. } => {
+                        "Import a file first, or remove the other chat’s selection."
+                    }
+                    Intent::SendAttachment { .. } => "Could not queue the file. Try again.",
+                    _ => "Action could not finish. Please try again.",
+                });
             }
         }
     }
@@ -343,6 +372,9 @@ impl ChatState {
             Tap::DownloadAttachment(message, index) => self
                 .intents
                 .push(Intent::DownloadAttachment { message, index }),
+            Tap::DiscardUpload(message, index) => {
+                self.intents.push(Intent::DiscardUpload { message, index })
+            }
             Tap::OpenAttachment(message, index) => {
                 self.keyboard = false;
                 self.intents.push(Intent::OpenAttachment { message, index });
@@ -402,10 +434,23 @@ impl ChatState {
                 self.symbols = !self.symbols;
                 self.shift = false;
             }
-            Tap::Send if self.can_send() => self.intents.push(Intent::Send {
+            Tap::AttachImported if self.can_attach() => self.intents.push(Intent::AttachImported {
                 conversation: self.active_id().unwrap(),
-                text: self.draft.trim().into(),
             }),
+            Tap::RemoveImported if self.selected_file().is_some() => {
+                self.intents.push(Intent::RemoveImported {
+                    conversation: self.active_id().unwrap(),
+                })
+            }
+            Tap::Send if self.can_send() => {
+                let conversation = self.active_id().unwrap();
+                let text = self.draft.trim().into();
+                self.intents.push(if self.selected_file().is_some() {
+                    Intent::SendAttachment { conversation, text }
+                } else {
+                    Intent::Send { conversation, text }
+                });
+            }
             Tap::Pause
                 if self.backend.status.actions_allowed()
                     && self.thread().is_some_and(|t| t.can_pause) =>
@@ -653,6 +698,24 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
                 Tap::DownloadAttachment(attachment.message, attachment.index),
                 enabled,
             ),
+            AttachmentState::OutboundQueued => (
+                "Cancel queued upload",
+                "Cancel queued upload",
+                Tap::DiscardUpload(attachment.message, attachment.index),
+                enabled,
+            ),
+            AttachmentState::Uploading => (
+                "Uploading",
+                "Uploading attachment",
+                Tap::CloseAttachment,
+                false,
+            ),
+            AttachmentState::UploadFailed => (
+                "Discard failed upload",
+                "Discard failed upload",
+                Tap::DiscardUpload(attachment.message, attachment.index),
+                enabled,
+            ),
             AttachmentState::Unavailable => (
                 "Unavailable",
                 "Attachment unavailable",
@@ -825,11 +888,16 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
         ));
     }
     let draft_text = editor_display(&s.draft, s.draft_cursor, s.keyboard, 70, "Message");
+    let file = s.selected_file();
+    let text_width = if s.supports_import() { 402.0 } else { 492.0 };
     let input = col()
         .key("signal.control.composer")
         .role("textbox")
         .label("Message composer")
-        .size(492.0, h - 118.0)
+        .size(
+            text_width,
+            h - 118.0 - if file.is_some() { 78.0 } else { 0.0 },
+        )
         .radius(28.0)
         .fill(Color::srgb(TILE))
         .padding(22.0)
@@ -846,31 +914,62 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
             .wrap_anywhere(),
         )
         .on_press(|s: &mut ChatState, tx: &mut Tx| s.press(Tap::Edit, tx));
-    col()
+    let mut footer = col()
         .absolute(0.0, top)
         .size(W as f32, h)
         .fill(Color::srgb(BG))
         .padding(20.0)
         .gap(9.0)
         .child(el().w_full().h(2.0).fill(Color::srgb(LINE)))
-        .child(actions)
-        .child(
+        .child(actions);
+    if let Some(file) = file {
+        let detail = format!("{} · {} KB", cut(&file.name, 27), file.size.div_ceil(1024));
+        footer = footer.child(
             row()
                 .w_full()
-                .gap(14.0)
+                .h(68.0)
+                .gap(8.0)
                 .center_y()
-                .child(input)
+                .child(label(&detail, 25.0, 440.0, INK).grow(1.0))
                 .child(control(
-                    "signal.control.send",
-                    "Send",
-                    "Send message",
-                    164.0,
-                    94.0,
+                    "signal.control.removefile",
+                    "Remove",
+                    "Remove selected attachment",
+                    132.0,
+                    60.0,
+                    false,
                     true,
-                    s.can_send(),
-                    Tap::Send,
+                    Tap::RemoveImported,
                 )),
-        )
+        );
+    }
+    let mut compose = row().w_full().gap(14.0).center_y();
+    if s.supports_import() {
+        compose = compose.child(control(
+            "signal.control.attachfile",
+            "+",
+            "Attach imported file",
+            76.0,
+            94.0,
+            false,
+            s.can_attach(),
+            Tap::AttachImported,
+        ));
+    }
+    footer.child(compose.child(input).child(control(
+        "signal.control.send",
+        if file.is_some() { "Send file" } else { "Send" },
+        if file.is_some() {
+            "Send attachment"
+        } else {
+            "Send message"
+        },
+        164.0,
+        94.0,
+        true,
+        s.can_send(),
+        Tap::Send,
+    )))
 }
 fn key(id: &str, word: &str, w: f32, tap: Tap, active: bool) -> El {
     let color = if active { BLUE_LIGHT } else { WHITE };
@@ -1292,8 +1391,13 @@ pub fn view(s: &ChatState, _: &mut Cx<ChatState>) -> El {
         Page::Thread(_) => {
             // Grow the composer from one line up to a compact mobile cap; the
             // thread always retains its own scroll viewport above it.
-            let composer_h =
-                (216.0 + ((s.draft.chars().count() / 24).min(2) as f32 * 40.0)).min(296.0);
+            let composer_h = (216.0 + ((s.draft.chars().count() / 24).min(2) as f32 * 40.0))
+                .min(296.0)
+                + if s.selected_file().is_some() {
+                    78.0
+                } else {
+                    0.0
+                };
             let composer_top = H as f32 - if s.keyboard { KEYS_H } else { HOME_H } - composer_h;
             root = root.child(timeline(s, composer_top)).child(thread_footer(
                 s,

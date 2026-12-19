@@ -72,9 +72,20 @@ impl NetworkWorker {
                 tokio::select! {
                     biased;
                     _ = cancelled => {},
-                    _ = run(account, store, receiver, &events) => {},
+                    _ = run(account, Arc::clone(&store), receiver, &events) => {},
                 }
             });
+            // The network future is gone. A cancelled upload must be retried
+            // explicitly even if a suspended engine keeps this same store open.
+            match store
+                .lock()
+                .ok()
+                .and_then(|store| store.pause_interrupted_media_uploads().ok())
+            {
+                Some(true) => changed(&events),
+                Some(false) => {}
+                None => status(&events, BackendStatus::Error),
+            }
         });
         Self {
             commands,
@@ -315,25 +326,29 @@ async fn online(
                 }
             },
             _ = std::future::ready(()), if has_work => {
-                match send_next(connection, account, store, events).await {
-                    Ok(sent) if sent => changed(events),
-                    Ok(_) => match refresh_next_group(connection, account, store, events).await {
-                        Ok(true) => changed(events),
-                        Ok(false) => match download_next_attachment(connection, store).await {
-                            Ok(true) => changed(events),
-                            Ok(false) => has_work = false,
-                            Err(WorkError::Network(_)) => return true,
-                            Err(WorkError::Store) => { status(events, BackendStatus::Error); return false; },
-                        },
-                        Err(WorkError::Network(_)) => return true,
-                        Err(WorkError::Store) => { status(events, BackendStatus::Error); return false; },
-                    },
+                match process_next_work(connection, account, store, events).await {
+                    Ok(true) => changed(events),
+                    Ok(false) => has_work = false,
                     Err(WorkError::Network(_)) => return true,
                     Err(WorkError::Store) => { status(events, BackendStatus::Error); return false; },
                 }
             }
         }
     }
+}
+
+/// Drive one durable work item at a time, keeping direct/group sends, authenticated
+/// group refresh, outbound attachment upload and inbound downloads on one engine.
+async fn process_next_work(
+    connection: &MessagingConnection,
+    account: &LinkedAccount,
+    store: &SharedStore,
+    events: &mpsc::Sender<Event>,
+) -> WorkResult<bool> {
+    if send_next(connection, account, store, events).await? { return Ok(true); }
+    if refresh_next_group(connection, account, store, events).await? { return Ok(true); }
+    if upload_next_attachment(connection, store, events).await? { return Ok(true); }
+    download_next_attachment(connection, store).await
 }
 
 async fn initialize(
@@ -484,6 +499,44 @@ async fn download_contacts(
         }
     }
     Ok(())
+}
+
+async fn upload_next_attachment(
+    connection: &MessagingConnection,
+    store: &SharedStore,
+    events: &mpsc::Sender<Event>,
+) -> WorkResult<bool> {
+    // The in-progress state is durable and is published before the network await.
+    let Some(job) = store
+        .lock()
+        .map_err(|_| WorkError::Store)?
+        .begin_media_upload()?
+    else {
+        return Ok(false);
+    };
+    changed(events);
+    match connection.upload_attachment(&job.ciphertext).await {
+        Ok(uploaded) => {
+            store
+                .lock()
+                .map_err(|_| WorkError::Store)?
+                .finish_media_upload(
+                    job.id,
+                    uploaded.cdn_number,
+                    &uploaded.cdn_key,
+                    Timestamp::from_epoch_millis(now_ms()),
+                )?;
+        }
+        Err(_) => {
+            // A CDN failure is not a recipient-send failure: no message was
+            // submitted. Retain the protected ciphertext for explicit Retry.
+            store
+                .lock()
+                .map_err(|_| WorkError::Store)?
+                .fail_media_upload(job.id)?;
+        }
+    }
+    Ok(true)
 }
 
 async fn download_next_attachment(

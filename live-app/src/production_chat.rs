@@ -4,6 +4,7 @@
 use crate::history_worker::{
     merge_history, open_completed_history, pending, prepare_history_conversations,
 };
+use crate::media_import::Imported;
 use crate::{
     account_store::{AccountStore, Status},
     network_worker::{Command, Event, NetworkWorker, SharedStore, now_ms},
@@ -17,8 +18,8 @@ use signal_live_messages::{
     GroupConversationView, OutboxItem, QueueKind,
 };
 use signal_runechat::model::{
-    Attachment, AttachmentPreview, AttachmentState, BackendStatus, ChatEngine, Contact,
-    Conversation, Delivery, Intent, Message, Outcome, Snapshot,
+    Attachment, AttachmentPreview, AttachmentState, BackendStatus, ChatEngine, ComposeAttachment,
+    Contact, Conversation, Delivery, Intent, Message, Outcome, Snapshot,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -100,6 +101,9 @@ fn attachment_projection(view: &AttachmentView) -> Attachment {
         StoredAttachmentState::Downloaded => AttachmentState::Downloaded,
         StoredAttachmentState::Failed => AttachmentState::Failed,
         StoredAttachmentState::Unavailable => AttachmentState::Unavailable,
+        StoredAttachmentState::OutboundQueued => AttachmentState::OutboundQueued,
+        StoredAttachmentState::Uploading => AttachmentState::Uploading,
+        StoredAttachmentState::UploadFailed => AttachmentState::UploadFailed,
     };
     Attachment {
         message: view.id.message,
@@ -230,6 +234,7 @@ pub struct ProductionEngine {
     zone: &'static str,
     own_target: ServiceId,
     preview: Option<AttachmentPreview>,
+    imported: Option<Imported>,
     history: Option<HistoryStore>,
     history_focus: Option<u64>,
 }
@@ -261,6 +266,7 @@ impl ProductionEngine {
             zone: violet::time::zone(city),
             own_target,
             preview: None,
+            imported: None,
             history,
             history_focus: None,
         };
@@ -323,6 +329,7 @@ impl ProductionEngine {
     }
     fn stop_on_storage_error(&mut self) {
         self.clear_preview();
+        self.imported = None;
         drop(self.network.take());
         self.status = BackendStatus::Error;
         self.resolving = false;
@@ -452,6 +459,16 @@ impl ChatEngine for ProductionEngine {
     fn attachments(&self) -> Vec<Attachment> {
         self.projection.attachments.clone()
     }
+    fn attachment_conversations(&self) -> Vec<u64> {
+        self.projection.targets.keys().copied().collect()
+    }
+    fn compose_attachment(&self) -> Option<ComposeAttachment> {
+        self.imported.as_ref().map(|file| ComposeAttachment {
+            conversation: file.conversation,
+            name: file.name().to_owned(),
+            size: file.size(),
+        })
+    }
     fn attachment_preview(&self) -> Option<AttachmentPreview> {
         self.preview.clone()
     }
@@ -518,6 +535,65 @@ impl ChatEngine for ProductionEngine {
                 self.refresh_projection()?;
                 self.wake();
             }
+            Intent::AttachImported { conversation } => {
+                self.target(*conversation)?; // direct conversations only
+                if self.imported.is_some() {
+                    return Err("Remove the previous file selection first".into());
+                }
+                self.imported = Some(Imported::load(
+                    *conversation,
+                    std::path::Path::new("/data"),
+                )?);
+            }
+            Intent::RemoveImported { conversation } => {
+                if self
+                    .imported
+                    .as_ref()
+                    .is_none_or(|file| file.conversation != *conversation)
+                {
+                    return Err("No selected file in that chat".into());
+                }
+                if let Some(file) = self.imported.take() {
+                    file.consume_if_current();
+                }
+            }
+            Intent::SendAttachment { conversation, text } => {
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err("Caption is too large".into());
+                }
+                let target = self.target(*conversation)?;
+                if self
+                    .imported
+                    .as_ref()
+                    .is_none_or(|file| file.conversation != *conversation)
+                {
+                    return Err("No selected file in that chat".into());
+                }
+                let file = self.imported.take().ok_or("Missing selected file")?;
+                let result = self.store_action(|store| {
+                    store.queue_attachment(
+                        target,
+                        text,
+                        file.name(),
+                        file.mime(),
+                        &file.bytes,
+                        Timestamp::from_epoch_millis(now_ms()),
+                    )
+                });
+                if let Err(error) = result {
+                    if self.status != BackendStatus::Error {
+                        self.imported = Some(file);
+                    }
+                    return Err(error);
+                }
+                // From here the outbox owns the encrypted file even across
+                // restart. A staging cleanup failure cannot cause a duplicate.
+                file.consume_if_current();
+                self.wake();
+                if self.refresh_projection().is_err() {
+                    self.stop_on_storage_error();
+                }
+            }
             Intent::Send { conversation, text } => {
                 if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
                     return Err("Message is empty or too large".into());
@@ -553,6 +629,16 @@ impl ChatEngine for ProductionEngine {
                 if self.refresh_projection().is_err() {
                     self.stop_on_storage_error();
                 }
+            }
+            Intent::DiscardUpload { message, index } => {
+                self.store_action(|store| {
+                    store.discard_media_upload(AttachmentId {
+                        message: *message,
+                        index: *index,
+                    })
+                })?;
+                self.refresh_projection()?;
+                self.wake();
             }
             Intent::DownloadAttachment { message, index } => {
                 self.store_action(|store| {
@@ -723,6 +809,7 @@ mod tests {
             navigation: None,
             zone: "UTC0",
             preview: None,
+            imported: None,
             history: None,
             history_focus: None,
         };
@@ -807,6 +894,109 @@ mod tests {
                     .any(|window| window == body.as_bytes())
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn rune_file_selection_requires_explicit_send_and_keeps_semantics_private() {
+        let root = std::env::temp_dir().join(format!(
+            "synthetic-signal-rune-file-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let stage = root.join("import");
+        std::fs::create_dir(&stage).unwrap();
+        let key = [0x42; 32];
+        let alice = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        let mut engine = ProductionEngine {
+            own_target: alice.own_aci(),
+            store: Arc::new(Mutex::new(alice)),
+            projection: Projection::empty(),
+            network: None,
+            status: BackendStatus::Offline,
+            resolving: false,
+            navigation: None,
+            zone: "UTC0",
+            preview: None,
+            imported: None,
+            history: None,
+            history_focus: None,
+        };
+        engine.refresh_projection().unwrap();
+        let Outcome::Open(id) = engine
+            .open_target(engine.own_target, Some("Note to Self"))
+            .unwrap()
+        else {
+            panic!("expected Note to Self");
+        };
+        let payload = b"synthetic attachment body";
+        let filename = "synthetic-private-filename.txt";
+        let hash: String = ring::digest::digest(&ring::digest::SHA256, payload)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        std::fs::write(stage.join("signal.attach-in"), payload).unwrap();
+        std::fs::write(stage.join("signal.attach"), serde_json::json!({"schema":1,"name":filename,"mime":"text/plain","size":payload.len(),"sha256":hash}).to_string()).unwrap();
+        engine.imported = Some(Imported::load(id, &stage).unwrap());
+        assert!(engine.store.lock().unwrap().queued().unwrap().is_empty());
+        let mut chat = ChatController::new(engine, "sigchatproof", Some(id));
+        let mut pixels = vec![0; violet::W * violet::H];
+        chat.render_pixels(&mut pixels).unwrap();
+        capture_fixture(&pixels, "rune-selected-file.ppm");
+        assert!(!chat.semantic_json().contains(filename));
+        assert!(
+            !chat
+                .semantic_json()
+                .contains(&String::from_utf8_lossy(payload).into_owned())
+        );
+        let tap = |chat: &mut ChatController<ProductionEngine>, id: &str, t: u64| {
+            let tree: serde_json::Value = serde_json::from_str(&chat.semantic_json()).unwrap();
+            let element = tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == id)
+                .unwrap();
+            let rect = element["rect"].as_array().unwrap();
+            // Violet serializes rectangles as origin plus width and height.
+            let x = (rect[0].as_i64().unwrap() + rect[2].as_i64().unwrap() / 2) as i32;
+            let y = (rect[1].as_i64().unwrap() + rect[3].as_i64().unwrap() / 2) as i32;
+            chat.input(Input::Down { x, y, t_us: t });
+            chat.input(Input::Up {
+                x,
+                y,
+                t_us: t + 30_000,
+            });
+            chat.tick();
+        };
+        tap(&mut chat, "signal.control.composer", 100_000);
+        chat.input(Input::Text('x'));
+        chat.input(Input::Submit);
+        chat.tick();
+        assert!(
+            chat.engine()
+                .store
+                .lock()
+                .unwrap()
+                .queued()
+                .unwrap()
+                .is_empty()
+        );
+        chat.render_pixels(&mut pixels).unwrap();
+        tap(&mut chat, "signal.control.send", 200_000);
+        chat.render_pixels(&mut pixels).unwrap();
+        capture_fixture(&pixels, "rune-queued-file.ppm");
+        assert!(!chat.semantic_json().contains(filename));
+        let store = chat.engine().store.lock().unwrap();
+        assert_eq!(store.queued().unwrap()[0].kind, QueueKind::MediaUpload);
+        assert!(store.next_queued().unwrap().is_none());
+        assert_eq!(
+            store.attachment_views().unwrap()[0].state,
+            StoredAttachmentState::OutboundQueued
+        );
+        assert!(!stage.join("signal.attach-in").exists());
+        drop(store);
+        drop(chat);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

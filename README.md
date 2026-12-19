@@ -3,7 +3,8 @@
 Native, independent Signal linked-device client for VioletOS. This source
 candidate provides the Rune inbox, contact lookup, foreground direct text
 messaging, durable encrypted outbox and inbound delivery/read state. It also
-supports receiving and opening authenticated direct media and long text. A
+supports receiving and opening authenticated direct media and long text, and
+sending privacy-padded encrypted files in direct chats. A
 separate optional history link requests and restores supported direct-text
 history; it describes partial imports as partial.
 
@@ -25,15 +26,56 @@ receipts use the existing Violet app and encrypted Storage interfaces.
   credential migration work described in [UPGRADE.md](UPGRADE.md).
 - Existing GroupV2 text conversations are discovered from authenticated
   incoming messages. Current membership and per-member delivery are checked
-  by the group transport described in [GROUPS.md](GROUPS.md). Group creation,
-  group media, voice/video playback, full historical archive fidelity, and
-  background reception remain separate work.
+  by the group transport described in [GROUPS.md](GROUPS.md). Direct outbound
+  files are supported; group creation, group media, voice/video playback,
+  full historical archive fidelity and background reception remain separate work.
 
 To link a fresh authorized installation, choose **Link this device**, grant
 network access as requested, and scan the one-time code from Signal's Linked
 devices screen. Confirm on both devices. A failed or interrupted registration
 does not automatically retry an uncertain request; the app retains protected
 pending state with explicit recovery options.
+
+## Direct attachment import and send
+
+Violet does not currently expose a native system document picker to this
+app. On an authorized emulator, stage one explicitly selected local file:
+
+```sh
+python3 tools/import-attachment.py /path/to/document.pdf \
+  --violet-cli /path/to/VioletOS/tools/violet_emu.py \
+  --support-dir /path/to/emulator-support
+```
+
+Open the intended direct chat or Note to Self, select **+**, review the
+filename and size, add an optional caption, then tap **Send file** to authorize
+queueing. Selection alone does not contact Signal or queue a message. Remove
+clears that import and the staging copy; the original host file is untouched.
+The staging copy is plaintext in Violet's app data import area until selected
+and sent or removed; it should be imported only on an authorized device.
+Do not run concurrent imports; one staged file is supported.
+
+Files may be up to 4 MiB, with at most four pending uploads. Transit encryption
+uses independent random keys, Signal's size-bucket padding, AES-256-CBC,
+HMAC-SHA256 and complete-ciphertext SHA-256. The protected outbox persists the
+encrypted file before returning queue success. The authenticated Signal v4
+upload-form API supplies CDN3 TUS authorization. The app validates the known
+Signal HTTPS origin, does not redirect credentials, verifies the acknowledged
+byte count, and only then commits the final pointer to the normal per-device
+Signal ratchet outbox. Note to Self uses the existing sent-sync path. Retrying
+an interrupted upload preserves the encrypted bytes; a new upload form may
+leave an orphaned encrypted CDN object, but no recipient message is queued
+until an upload is confirmed. A queued or failed file can be discarded before
+its upload is confirmed. Retrying an uncertain recipient send remains
+subject to the existing Signal outbox policy. The sender's protected local
+media cache retains the file if space permits.
+
+The feature currently supports direct files through the explicit import flow,
+CDN3 upload forms, and download/open of supported received formats. It still
+requires a system file picker or file-association integration for native
+physical-device selection, live linked-device upload validation, and larger
+media/streaming support. Tests use synthetic recipients, a mocked CDN transport,
+and genuine libsignal recipient encryption, without transmitting user data.
 
 ## Source pins and build
 

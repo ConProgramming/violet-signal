@@ -190,6 +190,8 @@ pub struct AttachmentPointer {
     pub height: Option<u32>,
     #[prost(string, optional, tag = "11")]
     pub caption: Option<String>,
+    #[prost(uint64, optional, tag = "13")]
+    pub upload_timestamp: Option<u64>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct ContactDetails {
