@@ -97,6 +97,12 @@ def main():
         env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"] = str(linker)
         cross = ROOT / "tools/cross"
         env["SIGNAL_ZIG"] = str(args.zig)
+        # Keep compiler cache writes in the selected build directory by default.
+        # An explicit prewarmed Zig cache can still be supplied in the environment.
+        for name, folder in (("ZIG_GLOBAL_CACHE_DIR", "zig-global-cache"),
+                             ("ZIG_LOCAL_CACHE_DIR", "zig-cache")):
+            env.setdefault(name, str(args.target_dir / folder))
+            Path(env[name]).mkdir(parents=True, exist_ok=True)
         env["CC_aarch64_unknown_linux_musl"] = str(cross / "zig-cc")
         env["CXX_aarch64_unknown_linux_musl"] = str(cross / "zig-cxx")
         env["AR_aarch64_unknown_linux_musl"] = str(args.stock / "bin/llvm-ar")
