@@ -327,6 +327,9 @@ impl ProductionEngine {
     /// the app is behind another app.
     pub fn hide_for_background(&mut self) {
         self.clear_preview();
+        // A selected but unsent import is foreground UI state. Drop its
+        // zeroizing buffer while retaining the app-owned staged file.
+        self.imported = None;
         self.projection = Projection::empty();
         self.history = None;
         self.history_focus = None;
@@ -868,6 +871,7 @@ mod tests {
             navigation: None,
             zone: "UTC0",
             preview: None,
+            imported: None,
             history: None,
             history_focus: None,
         };
@@ -881,9 +885,22 @@ mod tests {
                 text: "Synthetic pending outbox".into(),
             })
             .unwrap();
+        let stage = root.join("import");
+        std::fs::create_dir(&stage).unwrap();
+        let payload = b"synthetic selected but unsent file";
+        let hash: String = ring::digest::digest(&ring::digest::SHA256, payload)
+            .as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        std::fs::write(stage.join("signal.attach-in"), payload).unwrap();
+        std::fs::write(stage.join("signal.attach"), serde_json::json!({
+            "schema": 1, "name": "synthetic.txt", "mime": "text/plain",
+            "size": payload.len(), "sha256": hash,
+        }).to_string()).unwrap();
+        engine.imported = Some(Imported::load(id, &stage).unwrap());
         let chat = ChatController::new(engine, "sigchatproof", Some(id));
         let mut engine = chat.into_background_engine();
         engine.hide_for_background();
+        assert!(engine.imported.is_none());
+        assert_eq!(std::fs::read(stage.join("signal.attach-in")).unwrap(), payload);
         assert!(engine.snapshot().conversations.is_empty());
         assert!(engine.contacts().is_empty());
         // A transport must actually be present to remain in the hidden loop.
