@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Application-side state for Violet's optional ephemeral, awake/unlocked
-//! background lease. Unknown/old runtime answers fail closed.
+//! Application-side state for Violet's optional ephemeral background lease.
+//! Unknown and older runtime answers fail closed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Unsupported,
@@ -10,6 +10,7 @@ pub enum Status {
     Denied,
     Busy,
     Active,
+    ActiveLocked,
 }
 
 impl Status {
@@ -21,6 +22,7 @@ impl Status {
             "denied" => Self::Denied,
             "busy" => Self::Busy,
             "active" => Self::Active,
+            "active-locked" => Self::ActiveLocked,
             _ => Self::Unsupported,
         }
     }
@@ -31,12 +33,13 @@ impl Status {
 
     /// Never keep an account key for an unanswered, denied or missing lease.
     pub fn permits_background(self) -> bool {
-        self == Self::Active
+        matches!(self, Self::Active | Self::ActiveLocked)
     }
 
     pub fn notice(self) -> Option<&'static str> {
         match self {
             Self::Active => Some("Background sync stays active while awake and unlocked."),
+            Self::ActiveLocked => Some("Background sync stays active through lock until revoked."),
             Self::Denied => Some("Background sync was not approved."),
             Self::Busy => Some("A background session is already in use."),
             Self::Unsupported => Some("Background sync is unavailable on this Violet version."),
@@ -49,7 +52,16 @@ pub fn status() -> Status {
     Status::parse(&violet::sys("background-session status"))
 }
 pub fn request() -> Status {
-    Status::parse(&violet::sys("background-session request"))
+    // The locked scope has its own trusted prompt. Older runtimes can only
+    // grant the original awake/unlocked scope and must say so explicitly.
+    let locked_available =
+        Status::parse(&violet::sys("background-session status-locked")).available();
+    let command = if locked_available {
+        "background-session request-locked"
+    } else {
+        "background-session request"
+    };
+    Status::parse(&violet::sys(command))
 }
 pub fn renew() -> Status {
     Status::parse(&violet::sys("background-session renew"))
@@ -78,6 +90,8 @@ mod tests {
             assert!(!Status::parse(value).permits_background(), "{value}");
         }
         assert!(Status::parse("active\n").permits_background());
+        assert!(Status::parse("active-locked\n").permits_background());
+        assert!(!Status::parse("active-locked extra").permits_background());
     }
 
     #[test]
