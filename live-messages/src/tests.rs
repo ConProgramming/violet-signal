@@ -1942,3 +1942,428 @@ fn outbound_upload_discard_is_only_available_before_acknowledged_pointer() {
     assert!(store.discard_media_upload(attachment).is_err());
     assert_eq!(store.next_queued().unwrap().unwrap().kind, QueueKind::Sync);
 }
+
+#[test]
+fn group_attachment_upload_fanout_and_linked_sync_are_authenticated() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let shared = IdentityKeyPair::generate(&mut rng().unwrap());
+        let alice_f = Fixture::new(81, 1, Some(shared), trust.public_key, false);
+        let linked_f = Fixture::new(81, 2, Some(shared), trust.public_key, false);
+        let bob_f = Fixture::new(82, 1, None, trust.public_key, false);
+        let carol_f = Fixture::new(83, 1, None, trust.public_key, false);
+        let outsider_f = Fixture::new(84, 1, None, trust.public_key, false);
+        let mut alice = alice_f.open();
+        let mut bob = bob_f.open();
+        let mut carol = carol_f.open();
+        let mut linked = linked_f.open();
+        let mut outsider = outsider_f.open();
+        for store in [&mut alice, &mut bob, &mut carol, &mut linked, &mut outsider] {
+            store.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        }
+        let key = [0x45; 32];
+        let own = alice.own_aci();
+        let original = [own, bob.own_aci(), outsider.own_aci()];
+        let latest = [own, bob.own_aci(), carol.own_aci()];
+        let context = |revision| {
+            wire::GroupContextV2 {
+                master_key: Some(key.to_vec()),
+                revision: Some(revision),
+                group_change: None,
+                delete_data: None,
+            }
+            .encode_to_vec()
+        };
+        // Bootstrap the synthetic discovered group at the already authenticated
+        // store boundary. Every actual attachment recipient and sync below
+        // goes through real libsignal ratchet encryption and envelope opening.
+        let (sequence, mut journal) = alice.load().unwrap();
+        let stamp = time(100).epoch_millis();
+        groups::receive_group(
+            &mut journal,
+            bob.own_aci(),
+            bob.own_device_id(),
+            false,
+            false,
+            stamp,
+            &wire::DataMessage {
+                body: Some("Synthetic discovery".into()),
+                timestamp: Some(stamp),
+                group: Some(context(1)),
+                ..Default::default()
+            },
+            b"synthetic discovery envelope",
+        )
+        .unwrap();
+        alice.commit(sequence, &journal).unwrap();
+        alice
+            .apply_group_state(synthetic_group_state(key, 1, &original, false))
+            .unwrap();
+        let group = alice.group_conversations().unwrap()[0].id;
+        let clear = b"synthetic group attachment contents";
+        let caption = "Synthetic group attachment caption";
+        let upload_id = alice
+            .queue_group_attachment(
+                group,
+                caption,
+                "fixture.txt",
+                "text/plain",
+                clear,
+                time(200),
+            )
+            .unwrap();
+        let item = alice.outbox_item(upload_id).unwrap();
+        let message = item.message_id.unwrap();
+        assert_eq!(item.kind, QueueKind::MediaUpload);
+        assert!(item.group && item.target == own);
+        assert!(alice.next_queued().unwrap().is_none());
+        assert_eq!(
+            alice.attachment_views().unwrap()[0].state,
+            AttachmentState::OutboundQueued
+        );
+        let upload = alice.begin_media_upload().unwrap().unwrap();
+        assert_eq!(upload.id, upload_id);
+        assert_eq!(*upload.group.unwrap().master_key, key);
+        let encrypted = upload.ciphertext;
+        drop(alice);
+        let mut alice = alice_f.open();
+        assert_eq!(
+            alice.outbox_item(upload_id).unwrap().state,
+            Delivery::Paused
+        );
+        assert!(alice.group_conversations().unwrap()[0].can_retry);
+        alice.retry_group(group).unwrap();
+        let resumed = alice.begin_media_upload().unwrap().unwrap();
+        assert_eq!(&*resumed.ciphertext, &*encrypted);
+        assert!(resumed.group.is_some());
+        // Fresh membership before CDN allocation changes the original roster.
+        alice
+            .apply_group_state(synthetic_group_state(key, 2, &latest, false))
+            .unwrap();
+        assert!(alice.group_media_upload_authorized(upload_id).unwrap());
+        assert!(alice.next_queued().unwrap().is_none());
+        alice
+            .finish_media_upload(upload_id, 3, "synthetic-group-upload-key", time(220))
+            .unwrap();
+        assert!(alice.begin_media_upload().unwrap().is_none());
+        assert!(
+            alice.next_queued().unwrap().is_none(),
+            "CDN ACK is not a recipient send"
+        );
+        let pending = alice.next_group_fetch().unwrap().unwrap();
+        assert_eq!(*pending.master_key, key);
+        assert_eq!(
+            alice.attachment_views().unwrap()[0].state,
+            AttachmentState::Downloaded
+        );
+        assert_eq!(
+            &*alice
+                .read_attachment(AttachmentId { message, index: 0 })
+                .unwrap()
+                .bytes,
+            clear
+        );
+        drop(alice);
+        let mut alice = alice_f.open();
+        assert!(alice.next_queued().unwrap().is_none());
+        // Fanout is generated only with a fresh roster after the ACK.
+        alice
+            .apply_group_state(synthetic_group_state(key, 3, &latest, false))
+            .unwrap();
+        let jobs = alice
+            .queued()
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.kind == QueueKind::GroupText)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            jobs.iter().map(|job| job.target).collect::<BTreeSet<_>>(),
+            [bob.own_aci(), carol.own_aci()].into_iter().collect()
+        );
+        assert!(
+            jobs.iter()
+                .all(|job| job.group && job.message_id == Some(message))
+        );
+        let (_, state) = alice.load().unwrap();
+        let pointers = state
+            .outbox
+            .iter()
+            .filter(|job| job.kind == QueueKind::GroupText)
+            .map(|job| {
+                let data = wire::Content::decode(wire::unpad(&job.payload.0).unwrap())
+                    .unwrap()
+                    .data
+                    .unwrap();
+                assert_eq!(
+                    wire::GroupContextV2::decode(data.group.as_deref().unwrap())
+                        .unwrap()
+                        .revision,
+                    Some(3)
+                );
+                data.attachments[0].clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pointers[0], pointers[1],
+            "one acknowledged pointer reused for all members"
+        );
+        let ptr = wire::AttachmentPointer::decode(pointers[0].as_slice()).unwrap();
+        assert_eq!(ptr.cdn_key.as_deref(), Some("synthetic-group-upload-key"));
+        let pointer = pointers[0].clone();
+        for (index, recipient) in [&mut bob, &mut carol].into_iter().enumerate() {
+            let job = jobs
+                .iter()
+                .find(|job| job.target == recipient.own_aci())
+                .unwrap();
+            assert!(alice.group_send_authorized(job.id).unwrap());
+            let prepared = alice
+                .prepare_queued(job.id, &[bundle(recipient, ServiceIdKind::Aci, true)])
+                .await
+                .unwrap();
+            alice.mark_attempted(job.id).unwrap();
+            let raw = envelope(
+                own,
+                alice.own_device_id(),
+                recipient.own_aci(),
+                job.timestamp,
+                &prepared[0],
+                121 + index as u8,
+            );
+            assert_eq!(
+                recipient.receive(&raw, time(300)).await.unwrap(),
+                ReceiveOutcome::Sync
+            );
+            assert!(
+                recipient.attachment_views().unwrap().is_empty(),
+                "no group pointer before roster authentication"
+            );
+            assert_eq!(
+                recipient
+                    .apply_group_state(synthetic_group_state(key, 3, &latest, false))
+                    .unwrap(),
+                1
+            );
+            let views = recipient.attachment_views().unwrap();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].state, AttachmentState::Remote);
+            recipient.request_attachment(views[0].id).unwrap();
+            assert_eq!(
+                recipient.pending_attachment_jobs().unwrap()[0]
+                    .cdn_key
+                    .as_deref(),
+                Some("synthetic-group-upload-key")
+            );
+            let mut corrupted = encrypted.to_vec();
+            corrupted[18] ^= 1;
+            assert!(
+                recipient
+                    .apply_attachment_blob(views[0].id, &corrupted)
+                    .is_err()
+            );
+            recipient
+                .apply_attachment_blob(views[0].id, &encrypted)
+                .unwrap();
+            assert_eq!(
+                &*recipient.read_attachment(views[0].id).unwrap().bytes,
+                clear
+            );
+            alice.mark_submitted(job.id).unwrap();
+            let state = alice
+                .messages()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == message)
+                .unwrap()
+                .state;
+            assert_eq!(
+                state,
+                if index == 0 {
+                    Delivery::Pending
+                } else {
+                    Delivery::Submitted
+                }
+            );
+        }
+        let (_, state) = alice.load().unwrap();
+        let transcript = state
+            .outbox
+            .iter()
+            .filter(|job| job.kind == QueueKind::Sync)
+            .filter_map(|job| {
+                Some((
+                    job.id,
+                    wire::Content::decode(wire::unpad(&job.payload.0)?)
+                        .ok()?
+                        .sync?
+                        .sent?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(
+            transcript[0].1.message.as_ref().unwrap().attachments,
+            vec![pointer.clone()]
+        );
+        assert_eq!(transcript[0].1.unidentified_status.len(), 2);
+        let sync = alice.outbox_item(transcript[0].0).unwrap();
+        let prepared = alice
+            .prepare_queued(sync.id, &[bundle(&linked, ServiceIdKind::Aci, true)])
+            .await
+            .unwrap();
+        let raw = envelope(
+            own,
+            alice.own_device_id(),
+            linked.own_aci(),
+            sync.timestamp,
+            &prepared[0],
+            124,
+        );
+        linked.receive(&raw, time(400)).await.unwrap();
+        assert!(linked.attachment_views().unwrap().is_empty());
+        drop(linked);
+        let mut linked = linked_f.open();
+        linked
+            .apply_group_state(synthetic_group_state(key, 3, &latest, false))
+            .unwrap();
+        assert!(linked.group_conversations().unwrap()[0].messages[0].mine);
+        let view = linked.attachment_views().unwrap().pop().unwrap();
+        linked.apply_attachment_blob(view.id, &encrypted).unwrap();
+        assert_eq!(&*linked.read_attachment(view.id).unwrap().bytes, clear);
+        // Independent member receipts determine aggregate delivery/read state.
+        let stamp = jobs[0].timestamp.epoch_millis();
+        for (receipt, before, after) in [
+            (
+                Delivery::Delivered,
+                Delivery::Submitted,
+                Delivery::Delivered,
+            ),
+            (Delivery::Read, Delivery::Delivered, Delivery::Read),
+        ] {
+            for (index, member) in [bob.own_aci(), carol.own_aci()].into_iter().enumerate() {
+                let (sequence, mut state) = alice.load().unwrap();
+                update_receipt(&mut state, own, member, &[stamp], receipt).unwrap();
+                alice.commit(sequence, &state).unwrap();
+                assert_eq!(
+                    alice
+                        .messages()
+                        .unwrap()
+                        .into_iter()
+                        .find(|row| row.id == message)
+                        .unwrap()
+                        .state,
+                    if index == 0 { before } else { after }
+                );
+            }
+        }
+        // An authenticated pairwise sender outside the current roster cannot
+        // introduce a pointer by presenting a valid GroupContextV2.
+        let (sequence, mut state) = outsider.load().unwrap();
+        let stamp = time(500).epoch_millis();
+        let forged = state
+            .add_queue(
+                own,
+                stamp,
+                QueueKind::Text,
+                wire::Content {
+                    data: Some(wire::DataMessage {
+                        group: Some(context(3)),
+                        timestamp: Some(stamp),
+                        attachments: vec![pointer],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        outsider.commit(sequence, &state).unwrap();
+        let prepared = outsider
+            .prepare_queued(forged, &[bundle(&alice, ServiceIdKind::Aci, false)])
+            .await
+            .unwrap();
+        let raw = envelope(
+            outsider.own_aci(),
+            outsider.own_device_id(),
+            own,
+            Timestamp::from_epoch_millis(stamp),
+            &prepared[0],
+            125,
+        );
+        alice.receive(&raw, time(510)).await.unwrap();
+        assert_eq!(
+            alice
+                .apply_group_state(synthetic_group_state(key, 3, &latest, false))
+                .unwrap(),
+            0
+        );
+        assert_eq!(alice.attachment_views().unwrap().len(), 1);
+        let (_, state) = alice.load().unwrap();
+        assert!(
+            state
+                .deferred
+                .iter()
+                .any(|record| record._source == "unsupported-group" && record._content.0 == raw)
+        );
+        assert!(
+            !state
+                .deferred
+                .iter()
+                .any(|record| record._source == "signal-group-receive-media-v1")
+        );
+        // A later attachment's committed fanout may not resume after revision drift.
+        let second = alice
+            .queue_group_attachment(group, "", "next.txt", "text/plain", clear, time(600))
+            .unwrap();
+        let second_message = alice.outbox_item(second).unwrap().message_id;
+        alice.begin_media_upload().unwrap().unwrap();
+        alice
+            .finish_media_upload(second, 3, "synthetic-second-object", time(610))
+            .unwrap();
+        alice
+            .apply_group_state(synthetic_group_state(key, 3, &latest, false))
+            .unwrap();
+        let old = alice
+            .queued()
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.message_id == second_message)
+            .collect::<Vec<_>>();
+        assert_eq!(old.len(), 2);
+        alice
+            .apply_group_state(synthetic_group_state(key, 4, &[own, bob.own_aci()], false))
+            .unwrap();
+        for job in old {
+            assert!(!alice.group_send_authorized(job.id).unwrap());
+        }
+        assert!(!alice.group_conversations().unwrap()[0].can_retry);
+        // Membership denied before CDN creation leaves a cancellable local upload.
+        let denied = alice
+            .queue_group_attachment(group, "", "denied.txt", "text/plain", clear, time(700))
+            .unwrap();
+        let denied_message = alice.outbox_item(denied).unwrap().message_id.unwrap();
+        assert_eq!(alice.begin_media_upload().unwrap().unwrap().id, denied);
+        alice
+            .apply_group_state(synthetic_group_state(key, 5, &[own, bob.own_aci()], true))
+            .unwrap();
+        assert!(!alice.group_media_upload_authorized(denied).unwrap());
+        alice.fail_media_upload(denied).unwrap();
+        assert!(
+            alice
+                .queue_group_attachment(
+                    group,
+                    "",
+                    "not-allowed.txt",
+                    "text/plain",
+                    clear,
+                    time(800)
+                )
+                .is_err()
+        );
+        alice
+            .discard_media_upload(AttachmentId {
+                message: denied_message,
+                index: 0,
+            })
+            .unwrap();
+    });
+}

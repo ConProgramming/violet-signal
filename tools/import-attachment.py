@@ -44,7 +44,7 @@ def main():
                             str(args.support_dir), "data", "push", remote, str(path)], check=True, stdout=subprocess.DEVNULL)
         push("signal.attach-in", raw)
         push("signal.attach", marker)
-    print("File imported. In a direct Signal chat, tap +, review the selected attachment, then Send file.")
+    print("File imported. In the intended permitted Signal chat, tap +, review the selected attachment, then Send file.")
 
 
 if __name__ == "__main__":

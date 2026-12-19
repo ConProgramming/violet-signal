@@ -15,7 +15,7 @@ use signal_live_link::LinkedAccount;
 use signal_live_messages::{
     AttachmentId, AttachmentKind, AttachmentState as StoredAttachmentState, AttachmentView,
     ContactView, ConversationView, Delivery as StoredDelivery, Error as StoreError, MessageStore,
-    GroupConversationView, OutboxItem, QueueKind,
+    GroupConversationView, OutboxItem,
 };
 use signal_runechat::model::{
     Attachment, AttachmentPreview, AttachmentState, BackendStatus, ChatEngine, ComposeAttachment,
@@ -160,7 +160,7 @@ impl Projection {
             // contact sync, receipts, and sent transcripts remain backend work.
             let retry = queued.iter().find(|job| {
                 job.target == conversation.target
-                    && job.kind != QueueKind::GroupText
+                    && !job.group
                     && job.message_id.is_some()
                     && matches!(
                         job.state,
@@ -519,7 +519,17 @@ impl ChatEngine for ProductionEngine {
         self.projection.attachments.clone()
     }
     fn attachment_conversations(&self) -> Vec<u64> {
-        self.projection.targets.keys().copied().collect()
+        self.projection
+            .snapshot
+            .conversations
+            .iter()
+            .filter(|thread| {
+                thread.can_send
+                    && (self.projection.targets.contains_key(&thread.id)
+                        || self.projection.groups.contains(&thread.id))
+            })
+            .map(|thread| thread.id)
+            .collect()
     }
     fn compose_attachment(&self) -> Option<ComposeAttachment> {
         self.imported.as_ref().map(|file| ComposeAttachment {
@@ -595,7 +605,9 @@ impl ChatEngine for ProductionEngine {
                 self.wake();
             }
             Intent::AttachImported { conversation } => {
-                self.target(*conversation)?; // direct conversations only
+                if !self.attachment_conversations().contains(conversation) {
+                    return Err("Conversation cannot send attachments".into());
+                }
                 if self.imported.is_some() {
                     return Err("Remove the previous file selection first".into());
                 }
@@ -620,7 +632,11 @@ impl ChatEngine for ProductionEngine {
                 if text.len() > MAX_TEXT_BYTES {
                     return Err("Caption is too large".into());
                 }
-                let target = self.target(*conversation)?;
+                let target = if self.projection.groups.contains(conversation) {
+                    None
+                } else {
+                    Some(self.target(*conversation)?)
+                };
                 if self
                     .imported
                     .as_ref()
@@ -630,14 +646,26 @@ impl ChatEngine for ProductionEngine {
                 }
                 let file = self.imported.take().ok_or("Missing selected file")?;
                 let result = self.store_action(|store| {
-                    store.queue_attachment(
-                        target,
-                        text,
-                        file.name(),
-                        file.mime(),
-                        &file.bytes,
-                        Timestamp::from_epoch_millis(now_ms()),
-                    )
+                    let timestamp = Timestamp::from_epoch_millis(now_ms());
+                    if let Some(target) = target {
+                        store.queue_attachment(
+                            target,
+                            text,
+                            file.name(),
+                            file.mime(),
+                            &file.bytes,
+                            timestamp,
+                        )
+                    } else {
+                        store.queue_group_attachment(
+                            *conversation,
+                            text,
+                            file.name(),
+                            file.mime(),
+                            &file.bytes,
+                            timestamp,
+                        )
+                    }
                 });
                 if let Err(error) = result {
                     if self.status != BackendStatus::Error {
@@ -829,17 +857,34 @@ mod tests {
             unread: 0,
             messages,
         }];
-        let queue = vec![OutboxItem {
-            id: 12,
-            message_id: Some(1),
-            target,
-            timestamp: Timestamp::from_epoch_millis(1),
-            kind: signal_live_messages::QueueKind::Text,
-            state: StoredDelivery::Uncertain,
-            device_ids: Vec::new(),
-            required_devices: Vec::new(),
-            urgent: true,
-        }];
+        let queue = vec![
+            // A group upload uses our own ACI internally, nevertheless it
+            // must never enable Retry or route through this direct chat.
+            OutboxItem {
+                id: 11,
+                message_id: Some(2),
+                target,
+                timestamp: Timestamp::from_epoch_millis(1),
+                kind: QueueKind::MediaUpload,
+                group: true,
+                state: StoredDelivery::Paused,
+                device_ids: Vec::new(),
+                required_devices: Vec::new(),
+                urgent: false,
+            },
+            OutboxItem {
+                id: 12,
+                message_id: Some(1),
+                target,
+                timestamp: Timestamp::from_epoch_millis(1),
+                kind: QueueKind::Text,
+                group: false,
+                state: StoredDelivery::Uncertain,
+                device_ids: Vec::new(),
+                required_devices: Vec::new(),
+                urgent: true,
+            },
+        ];
         let projection = Projection::new(conversations, Vec::new(), queue, "UTC0");
         assert_eq!(
             projection.snapshot.conversations[0].messages[0].delivery,
@@ -1081,6 +1126,15 @@ mod tests {
     }
     #[test]
     fn rune_file_selection_requires_explicit_send_and_keeps_semantics_private() {
+        check_rune_file_selection(false);
+    }
+
+    #[test]
+    fn rune_group_file_selection_queues_only_group_upload_and_keeps_semantics_private() {
+        check_rune_file_selection(true);
+    }
+
+    fn check_rune_file_selection(group: bool) {
         let root = std::env::temp_dir().join(format!(
             "synthetic-signal-rune-file-{}",
             rand::random::<u64>()
@@ -1089,7 +1143,8 @@ mod tests {
         let stage = root.join("import");
         std::fs::create_dir(&stage).unwrap();
         let key = [0x42; 32];
-        let alice = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        let mut alice = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        let group_id = group.then(|| fixture::known_group(&mut alice).unwrap());
         let mut engine = ProductionEngine {
             own_target: alice.own_aci(),
             store: Arc::new(Mutex::new(alice)),
@@ -1105,12 +1160,17 @@ mod tests {
             history_focus: None,
         };
         engine.refresh_projection().unwrap();
-        let Outcome::Open(id) = engine
-            .open_target(engine.own_target, Some("Note to Self"))
-            .unwrap()
-        else {
-            panic!("expected Note to Self");
+        let id = if let Some(id) = group_id {
+            assert!(engine.projection.groups.contains(&id));
+            assert!(!engine.projection.targets.contains_key(&id));
+            id
+        } else {
+            let Outcome::Open(id) = engine.open_target(engine.own_target, Some("Note to Self")).unwrap() else {
+                panic!("expected Note to Self");
+            };
+            id
         };
+        assert!(engine.attachment_conversations().contains(&id));
         let payload = b"synthetic attachment body";
         let filename = "synthetic-private-filename.txt";
         let hash: String = ring::digest::digest(&ring::digest::SHA256, payload)
@@ -1125,7 +1185,7 @@ mod tests {
         let mut chat = ChatController::new(engine, "sigchatproof", Some(id));
         let mut pixels = vec![0; violet::W * violet::H];
         chat.render_pixels(&mut pixels).unwrap();
-        capture_fixture(&pixels, "rune-selected-file.ppm");
+        capture_fixture(&pixels, if group { "rune-selected-group-file.ppm" } else { "rune-selected-file.ppm" });
         assert!(!chat.semantic_json().contains(filename));
         assert!(
             !chat
@@ -1168,10 +1228,17 @@ mod tests {
         chat.render_pixels(&mut pixels).unwrap();
         tap(&mut chat, "signal.control.send", 200_000);
         chat.render_pixels(&mut pixels).unwrap();
-        capture_fixture(&pixels, "rune-queued-file.ppm");
+        capture_fixture(&pixels, if group { "rune-queued-group-file.ppm" } else { "rune-queued-file.ppm" });
         assert!(!chat.semantic_json().contains(filename));
         let store = chat.engine().store.lock().unwrap();
-        assert_eq!(store.queued().unwrap()[0].kind, QueueKind::MediaUpload);
+        let queue = store.queued().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].kind, QueueKind::MediaUpload);
+        assert_eq!(queue[0].group, group);
+        if group {
+            let message = queue[0].message_id.unwrap();
+            assert!(store.group_conversations().unwrap()[0].messages.iter().any(|row| row.id == message));
+        }
         assert!(store.next_queued().unwrap().is_none());
         assert_eq!(
             store.attachment_views().unwrap()[0].state,

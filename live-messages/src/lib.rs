@@ -388,6 +388,8 @@ pub struct OutboxItem {
     pub target: ServiceId,
     pub timestamp: Timestamp,
     pub kind: QueueKind,
+    /// GroupText and group MediaUpload entries must never route to direct UI retry.
+    pub group: bool,
     pub state: Delivery,
     pub device_ids: Vec<DeviceId>,
     pub required_devices: Vec<DeviceId>,
@@ -430,6 +432,7 @@ impl Queued {
             target: service(&self.target)?,
             timestamp: Timestamp::from_epoch_millis(self.timestamp),
             kind: self.kind,
+            group: self.kind == QueueKind::GroupText || groups::is_group_upload(self)?,
             state: self.state,
             device_ids: self
                 .devices

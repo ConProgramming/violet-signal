@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Durable encrypted direct-attachment jobs. A transit upload acknowledgement
-//! creates the normal per-device Signal outbox entry atomically in the journal.
+//! Durable encrypted attachment jobs. A transit upload acknowledgement
+//! atomically promotes to the normal direct or deferred GroupV2 send path.
 use super::*;
 use aes::Aes256;
 use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
@@ -22,6 +22,7 @@ struct UploadBlob {
 pub struct MediaUpload {
     pub id: u64,
     pub ciphertext: Zeroizing<Vec<u8>>,
+    pub group: Option<GroupFetchJob>,
 }
 
 pub fn valid_outbound_metadata(name: &str, mime: &str) -> bool {
@@ -92,7 +93,7 @@ fn pending_pointer(job: &Queued) -> Result<(wire::Content, wire::AttachmentPoint
     let content = wire::Content::decode(wire::unpad(&job.payload.0).ok_or(Error::State)?)
         .map_err(|_| Error::Storage)?;
     let data = content.data.as_ref().ok_or(Error::Storage)?;
-    if data.group.is_some() || data.attachments.len() != 1 {
+    if data.attachments.len() != 1 {
         return Err(Error::Storage);
     }
     let pointer = wire::AttachmentPointer::decode(data.attachments[0].as_slice())
@@ -210,29 +211,13 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn queue_attachment(
-        &mut self,
-        target: ServiceId,
-        caption: &str,
+    fn prepare_outbound_attachment(
+        &self,
+        state: &Journal,
         name: &str,
         mime: &str,
         bytes: &[u8],
-        timestamp: Timestamp,
-    ) -> Result<u64> {
-        if target.raw_uuid().is_nil() || caption.len() > MAX_INLINE_TEXT_BYTES {
-            return Err(Error::Invalid);
-        }
-        let (seq, mut state) = self.load()?;
-        if state.messages.len() >= MAX_RECORDS {
-            return Err(Error::Capacity);
-        }
-        if state
-            .contacts
-            .get(&target.service_id_string())
-            .is_some_and(|c| c.expire_timer.unwrap_or_default() > 0)
-        {
-            return Err(Error::Unsupported);
-        }
+    ) -> Result<(wire::AttachmentPointer, Zeroizing<Vec<u8>>)> {
         let pending = state
             .outbox
             .iter()
@@ -255,7 +240,71 @@ impl MessageStore {
         if used.saturating_add(encrypted.len() as u64 + 512) > MAX_PENDING_DISK {
             return Err(Error::Capacity);
         }
-        let timestamp = state.timestamp(timestamp)?;
+        Ok((pointer, encrypted))
+    }
+
+    fn persist_outbound_attachment(
+        &self,
+        seq: u64,
+        state: &mut Journal,
+        target: ServiceId,
+        message: u64,
+        timestamp: u64,
+        data: wire::DataMessage,
+        encrypted: &[u8],
+    ) -> Result<u64> {
+        let id = state.add_queue(
+            target,
+            timestamp,
+            QueueKind::MediaUpload,
+            wire::Content {
+                data: Some(data),
+                ..Default::default()
+            },
+            Some(message),
+        )?;
+        // The journal must never refer to an uncommitted file. An orphan after
+        // a failed journal commit is removed at reopen, but an uncertain commit
+        // keeps the file so that its authenticated job can be recovered.
+        self.remove_upload_blob(id)?;
+        let blob = UploadBlob {
+            queue: id,
+            message,
+            digest: hex_sha(encrypted),
+            ciphertext: SecretBytes(encrypted.to_vec()),
+        };
+        self.upload_vault(id)?
+            .commit(0, &blob, &mut rng()?)
+            .map_err(|_| Error::Storage)?;
+        self.commit(seq, state)?;
+        Ok(id)
+    }
+
+    pub fn queue_attachment(
+        &mut self,
+        target: ServiceId,
+        caption: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+        requested: Timestamp,
+    ) -> Result<u64> {
+        if target.raw_uuid().is_nil() || caption.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(Error::Invalid);
+        }
+        let (seq, mut state) = self.load()?;
+        if state.messages.len() >= MAX_RECORDS {
+            return Err(Error::Capacity);
+        }
+        if state
+            .contacts
+            .get(&target.service_id_string())
+            .is_some_and(|c| c.expire_timer.unwrap_or_default() > 0)
+        {
+            return Err(Error::Unsupported);
+        }
+        let (pointer, encrypted) = self.prepare_outbound_attachment(&state, name, mime, bytes)?;
+        let timestamp = state.timestamp(requested)?;
         let message = state.id()?;
         let data = wire::DataMessage {
             body: (!caption.trim().is_empty()).then(|| caption.to_owned()),
@@ -279,31 +328,47 @@ impl MessageStore {
             state: Delivery::Pending,
             deleted: false,
         });
-        let id = state.add_queue(
-            target,
+        self.persist_outbound_attachment(
+            seq, &mut state, target, message, timestamp, data, &encrypted,
+        )
+    }
+
+    pub fn queue_group_attachment(
+        &mut self,
+        conversation: u64,
+        caption: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+        requested: Timestamp,
+    ) -> Result<u64> {
+        if caption.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(Error::Invalid);
+        }
+        let (seq, mut state) = self.load()?;
+        let timestamp = state.timestamp(requested)?;
+        let (message, mut data) = groups::queue_media_row(
+            &mut state,
+            conversation,
+            self.account.aci,
+            self.account.device,
             timestamp,
-            QueueKind::MediaUpload,
-            wire::Content {
-                data: Some(data),
-                ..Default::default()
-            },
-            Some(message),
+            caption,
+            &self.account.profile[..],
         )?;
-        // The journal must never refer to an uncommitted file. An orphan after
-        // a failed journal commit is removed at reopen, but an uncertain commit
-        // keeps the file so that its authenticated job can be recovered.
-        self.remove_upload_blob(id)?;
-        let blob = UploadBlob {
-            queue: id,
+        let (pointer, encrypted) = self.prepare_outbound_attachment(&state, name, mime, bytes)?;
+        data.attachments = vec![pointer.encode_to_vec()];
+        // The placeholder own ACI cannot leave MediaUpload as a recipient;
+        // the verified group context controls deferred fanout after CDN ACK.
+        self.persist_outbound_attachment(
+            seq,
+            &mut state,
+            self.account.aci,
             message,
-            digest: hex_sha(&encrypted),
-            ciphertext: SecretBytes(encrypted.to_vec()),
-        };
-        self.upload_vault(id)?
-            .commit(0, &blob, &mut rng()?)
-            .map_err(|_| Error::Storage)?;
-        self.commit(seq, &state)?;
-        Ok(id)
+            timestamp,
+            data,
+            &encrypted,
+        )
     }
 
     /// Persist the upload's in-progress state before returning its encrypted
@@ -319,12 +384,14 @@ impl MessageStore {
         };
         let (_, pointer) = pending_pointer(job)?;
         let blob = self.upload_blob(job, &pointer)?;
+        let group = groups::media_upload_fetch(&state, job)?;
         let id = job.id;
         state.set_state(id, Delivery::Ready)?;
         self.commit(seq, &state)?;
         Ok(Some(MediaUpload {
             id,
             ciphertext: Zeroizing::new(blob.ciphertext.0.clone()),
+            group,
         }))
     }
 
@@ -375,8 +442,8 @@ impl MessageStore {
     }
 
     /// Once the CDN acknowledged the exact ciphertext, replace the internal
-    /// upload job with a normal direct/Note-to-Self outbox entry. The pointer
-    /// and message record are committed together before any ratchet send.
+    /// upload job with a normal direct/Note-to-Self outbox entry or an existing
+    /// deferred group send. The pointer and next stage commit together.
     pub fn finish_media_upload(
         &mut self,
         id: u64,
@@ -413,20 +480,23 @@ impl MessageStore {
         data.attachments = vec![pointer.encode_to_vec()];
         let message = job.message.ok_or(Error::State)?;
         let target = service(&job.target)?;
-        let sent = sent_content(target, job.timestamp, data.clone());
-        state
-            .raw_content
-            .insert(message, SecretBytes(sent.encode_to_vec()));
-        let (kind, payload) = if target == self.account.aci {
-            (QueueKind::Sync, sent)
-        } else {
-            content.data = Some(data);
-            (QueueKind::Text, content)
-        };
-        let job = &mut state.outbox[at];
-        job.kind = kind;
-        job.payload = SecretBytes(wire::padded(&payload));
-        state.set_state(id, Delivery::Pending)?;
+        let stamp = job.timestamp;
+        if !groups::stage_uploaded_media(&mut state, at, &data)? {
+            let sent = sent_content(target, stamp, data.clone());
+            state
+                .raw_content
+                .insert(message, SecretBytes(sent.encode_to_vec()));
+            let (kind, payload) = if target == self.account.aci {
+                (QueueKind::Sync, sent)
+            } else {
+                content.data = Some(data);
+                (QueueKind::Text, content)
+            };
+            let job = &mut state.outbox[at];
+            job.kind = kind;
+            job.payload = SecretBytes(wire::padded(&payload));
+            state.set_state(id, Delivery::Pending)?;
+        }
         self.commit(seq, &state)?;
         // A committed normal outbox contains the complete pointer. Any orphan
         // blob after a cleanup error is harmless and removed at reopen.

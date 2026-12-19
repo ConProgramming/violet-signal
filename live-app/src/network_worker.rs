@@ -351,7 +351,7 @@ async fn process_next_work(
     events: &mpsc::Sender<Event>,
 ) -> WorkResult<bool> {
     if send_next(connection, account, store, events).await? { return Ok(true); }
-    if upload_next_attachment(connection, store, events).await? { return Ok(true); }
+    if upload_next_attachment(connection, account, store, events).await? { return Ok(true); }
     if download_next_attachment(connection, store).await? { return Ok(true); }
     refresh_next_group(connection, account, store, events).await
 }
@@ -508,6 +508,7 @@ async fn download_contacts(
 
 async fn upload_next_attachment(
     connection: &MessagingConnection,
+    account: &LinkedAccount,
     store: &SharedStore,
     events: &mpsc::Sender<Event>,
 ) -> WorkResult<bool> {
@@ -520,6 +521,23 @@ async fn upload_next_attachment(
         return Ok(false);
     };
     changed(events);
+    if let Some(group) = &job.group {
+        // Refresh membership before allocating a CDN object. After upload ACK,
+        // the same group service is used again by the normal deferred fanout.
+        if let Err(error) = refresh_group(connection, account, store, group, events).await {
+            store
+                .lock()
+                .map_err(|_| WorkError::Store)?
+                .fail_media_upload(job.id)?;
+            changed(events);
+            return Err(error);
+        }
+        let mut protected = store.lock().map_err(|_| WorkError::Store)?;
+        if !protected.group_media_upload_authorized(job.id)? {
+            protected.fail_media_upload(job.id)?;
+            return Ok(true);
+        }
+    }
     match connection.upload_attachment(&job.ciphertext).await {
         Ok(uploaded) => {
             store

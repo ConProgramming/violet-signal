@@ -234,9 +234,9 @@ fn pointers(state: &Journal, message_id: u64) -> Result<Vec<Vec<u8>>> {
     let Some(data) = data else {
         return Ok(Vec::new());
     };
-    // Do not open attachments from unsupported groups, view-once or timed
-    // messages; their ciphertext stays outside the visible content path.
-    if data.group.is_some()
+    // Group media is only stored against a row after fresh authenticated
+    // membership. Reject mismatched contexts, view-once and timed content.
+    if (data.group.is_some() && !groups::attachment_matches_group(state, message, &data)?)
         || data.view_once == Some(true)
         || data.expire_timer.unwrap_or_default() > 0
     {

@@ -8,7 +8,9 @@ use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 pub type GroupId = [u8; 32];
 const STATE: &str = "signal-group-state-v2";
 const RECEIVE: &str = "signal-group-receive-v2";
+const RECEIVE_MEDIA: &str = "signal-group-receive-media-v1";
 const SEND: &str = "signal-group-send-v2";
+const SEND_MEDIA: &str = "signal-group-send-media-v1";
 const REFRESH: &str = "signal-group-refresh-v2";
 const MAX_GROUPS: usize = 512;
 const MAX_GROUP_MEMBERS: usize = 1000;
@@ -145,6 +147,13 @@ impl Drop for PendingReceive {
     }
 }
 
+// A separate deferred tag preserves the existing encrypted text record format.
+#[derive(Serialize, Deserialize)]
+struct PendingMediaReceive {
+    receive: PendingReceive,
+    data: SecretBytes,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PendingSend {
     group_id: GroupId,
@@ -167,6 +176,15 @@ fn decode<T: serde::de::DeserializeOwned>(record: &Deferred) -> Result<T> {
         .deserialize(&record._content.0)
         .map_err(|_| Error::Storage)
 }
+fn pending_receive(record: &Deferred) -> Result<(PendingReceive, Option<SecretBytes>)> {
+    if record._source == RECEIVE_MEDIA {
+        let media: PendingMediaReceive = decode(record)?;
+        Ok((media.receive, Some(media.data)))
+    } else {
+        Ok((decode(record)?, None))
+    }
+}
+
 fn add<T: Serialize>(s: &mut Journal, kind: &str, data: &T) -> Result<u64> {
     if s.deferred.len() >= MAX_RECORDS {
         return Err(Error::Capacity);
@@ -239,8 +257,8 @@ fn ensure(s: &mut Journal, context: &Context) -> Result<()> {
 }
 
 /// Called after genuine envelope/session authentication and before the normal
-/// journal commit and server ACK. Expiring, media and unsupported types remain
-/// retained encrypted; no guess about group membership reaches the UI.
+/// journal commit and server ACK. Group text and regular media wait for an
+/// authenticated roster before their decrypted content becomes visible.
 pub(super) fn receive_group(
     s: &mut Journal,
     source: ServiceId,
@@ -260,35 +278,45 @@ pub(super) fn receive_group(
         && data.timestamp.is_none_or(|stamp| stamp == timestamp)
         && data.view_once != Some(true)
         && data.expire_timer.unwrap_or_default() == 0
-        && data.attachments.is_empty()
         && data.reaction.is_none()
         && data.delete.is_none()
         && data.flags.unwrap_or_default() == 0
         && data.required_protocol_version.unwrap_or_default() <= 8
         && !ctx.delete_data;
     let body = if supported {
-        data.body
-            .as_ref()
-            .filter(|body| !body.is_empty() && body.len() <= MAX_INLINE_TEXT_BYTES)
-            .cloned()
+        match data.body.as_deref() {
+            Some(body) if !body.is_empty() && body.len() <= MAX_INLINE_TEXT_BYTES => {
+                Some(body.to_owned())
+            }
+            None | Some("") if !data.attachments.is_empty() => Some(String::new()),
+            _ => None,
+        }
     } else {
         None
     };
-    add(
-        s,
-        RECEIVE,
-        &PendingReceive {
-            group_id: ctx.group_id,
-            revision: ctx.revision,
-            sender: source.service_id_string(),
-            device: device.into(),
-            outgoing,
-            sealed,
-            timestamp,
-            body,
-            raw_envelope: SecretBytes(raw_envelope.to_vec()),
-        },
-    )?;
+    let receive = PendingReceive {
+        group_id: ctx.group_id,
+        revision: ctx.revision,
+        sender: source.service_id_string(),
+        device: device.into(),
+        outgoing,
+        sealed,
+        timestamp,
+        body,
+        raw_envelope: SecretBytes(raw_envelope.to_vec()),
+    };
+    if receive.body.is_some() && !data.attachments.is_empty() {
+        add(
+            s,
+            RECEIVE_MEDIA,
+            &PendingMediaReceive {
+                receive,
+                data: SecretBytes(data.encode_to_vec()),
+            },
+        )?;
+    } else {
+        add(s, RECEIVE, &receive)?;
+    }
     Ok(ReceiveOutcome::Sync)
 }
 
@@ -354,6 +382,196 @@ fn payload(group: &GroupRecord, body: &str, timestamp: u64, profile: &[u8]) -> w
     }
 }
 
+/// A media pointer is visible only when the durable row and its authenticated
+/// group context agree. Previously authorized history remains readable after
+/// removal from a group; pending incoming content has no raw_content row.
+pub(super) fn attachment_matches_group(
+    s: &Journal,
+    row: &Message,
+    data: &wire::DataMessage,
+) -> Result<bool> {
+    let Some(raw) = data.group.as_deref() else {
+        return Ok(false);
+    };
+    let ctx = context(raw)?;
+    let Some((_, group)) = find(s, &ctx.group_id)? else {
+        return Ok(false);
+    };
+    Ok(row.peer == group.peer()
+        && group.key == *ctx.key
+        && group
+            .revision
+            .is_some_and(|revision| revision >= ctx.revision))
+}
+
+fn stored_media_data(s: &Journal, message: u64) -> Result<Option<wire::DataMessage>> {
+    let Some(raw) = s.raw_content.get(&message) else {
+        return Ok(None);
+    };
+    let content = wire::Content::decode(raw.0.as_slice()).map_err(|_| Error::Storage)?;
+    Ok(content
+        .data
+        .or_else(|| {
+            content
+                .sync
+                .and_then(|sync| sync.sent)
+                .and_then(|sent| sent.message)
+        })
+        .filter(|data| !data.attachments.is_empty()))
+}
+
+pub(super) fn queue_media_row(
+    s: &mut Journal,
+    conversation: u64,
+    own: ServiceId,
+    device: DeviceId,
+    timestamp: u64,
+    caption: &str,
+    profile: &[u8],
+) -> Result<(u64, wire::DataMessage)> {
+    let group = by_conversation(s, conversation)?;
+    let own = own.service_id_string();
+    if !group.allowed(&own) {
+        return Err(Error::Unsupported);
+    }
+    let message = group_message(
+        s,
+        &group.group_id,
+        &own,
+        device.into(),
+        true,
+        timestamp,
+        caption,
+        Delivery::Pending,
+    )?;
+    let mut data = payload(&group, caption, timestamp, profile);
+    if caption.is_empty() {
+        data.body = None;
+    }
+    Ok((message, data))
+}
+
+fn media_job_context(job: &Queued) -> Result<Option<Context>> {
+    if job.kind != QueueKind::MediaUpload {
+        return Ok(None);
+    }
+    let content = wire::Content::decode(wire::unpad(&job.payload.0).ok_or(Error::State)?)
+        .map_err(|_| Error::Storage)?;
+    content
+        .data
+        .as_ref()
+        .ok_or(Error::Storage)?
+        .group
+        .as_deref()
+        .map(context)
+        .transpose()
+}
+
+pub(super) fn is_group_upload(job: &Queued) -> Result<bool> {
+    Ok(media_job_context(job)?.is_some())
+}
+
+fn media_upload_group(s: &Journal, job: &Queued) -> Result<Option<GroupRecord>> {
+    let Some(ctx) = media_job_context(job)? else {
+        return Ok(None);
+    };
+    let (_, group) = find(s, &ctx.group_id)?.ok_or(Error::State)?;
+    let row = s
+        .messages
+        .iter()
+        .find(|row| Some(row.id) == job.message)
+        .ok_or(Error::State)?;
+    // The own ACI is only an internal placeholder, never a recipient. A
+    // media-upload job cannot be mistaken for a direct or group fanout send.
+    if job.target != s.aci_name
+        || !row.outgoing
+        || row.sender != s.aci_name
+        || row.peer != group.peer()
+        || row.timestamp != job.timestamp
+        || group.key != *ctx.key
+        || group
+            .revision
+            .is_none_or(|revision| revision < ctx.revision)
+    {
+        return Err(Error::Storage);
+    }
+    Ok(Some(group))
+}
+
+pub(super) fn media_upload_fetch(s: &Journal, job: &Queued) -> Result<Option<GroupFetchJob>> {
+    Ok(media_upload_group(s, job)?.map(|group| GroupFetchJob {
+        group_id: group.group_id,
+        master_key: Zeroizing::new(group.key),
+    }))
+}
+
+/// Persist the verified CDN pointer and existing deferred GroupV2 send in the
+/// same journal commit. Fresh roster processing, not the uploader, creates
+/// actual per-recipient ratchet jobs.
+pub(super) fn stage_uploaded_media(
+    s: &mut Journal,
+    at: usize,
+    data: &wire::DataMessage,
+) -> Result<bool> {
+    let job = s.outbox.get(at).ok_or(Error::State)?;
+    let Some(group) = media_upload_group(s, job)? else {
+        return Ok(false);
+    };
+    let message = job.message.ok_or(Error::State)?;
+    let timestamp = job.timestamp;
+    let row = s
+        .messages
+        .iter()
+        .find(|row| row.id == message)
+        .ok_or(Error::State)?;
+    if !attachment_matches_group(s, row, data)? {
+        return Err(Error::Storage);
+    }
+    s.raw_content.insert(
+        message,
+        SecretBytes(group_sent(timestamp, data.clone(), &[]).encode_to_vec()),
+    );
+    s.messages
+        .iter_mut()
+        .find(|row| row.id == message)
+        .ok_or(Error::State)?
+        .state = Delivery::Pending;
+    add(
+        s,
+        SEND_MEDIA,
+        &PendingSend {
+            group_id: group.group_id,
+            message,
+        },
+    )?;
+    s.outbox.remove(at);
+    Ok(true)
+}
+
+fn retryable_group_job(job: &Queued, group: &GroupRecord) -> bool {
+    if !matches!(
+        job.state,
+        Delivery::Failed | Delivery::Uncertain | Delivery::Paused
+    ) {
+        return false;
+    }
+    match job.kind {
+        QueueKind::GroupText => queued_context(job).is_ok_and(|ctx| {
+            ctx.group_id == group.group_id
+                && *ctx.key == group.key
+                && group.revision == Some(ctx.revision)
+                && group.member(&job.target, ctx.revision)
+        }),
+        QueueKind::MediaUpload => {
+            job.state != Delivery::Uncertain
+                && media_job_context(job).is_ok_and(|ctx| {
+                    ctx.is_some_and(|ctx| ctx.group_id == group.group_id && *ctx.key == group.key)
+                })
+        }
+        _ => false,
+    }
+}
+
 impl MessageStore {
     /// Work is only selected from protected authenticated inbound context or
     /// an explicitly queued outgoing group message.
@@ -361,8 +579,8 @@ impl MessageStore {
         let (_, s) = self.load()?;
         for record in &s.deferred {
             let group_id = match record._source.as_str() {
-                RECEIVE => decode::<PendingReceive>(record)?.group_id,
-                SEND => decode::<PendingSend>(record)?.group_id,
+                RECEIVE | RECEIVE_MEDIA => pending_receive(record)?.0.group_id,
+                SEND | SEND_MEDIA => decode::<PendingSend>(record)?.group_id,
                 REFRESH => decode::<GroupId>(record)?,
                 _ => continue,
             };
@@ -444,12 +662,12 @@ impl MessageStore {
         let receive_jobs = s
             .deferred
             .iter()
-            .filter(|record| record._source == RECEIVE)
-            .map(|record| Ok((record._id, decode::<PendingReceive>(record)?)))
+            .filter(|record| matches!(record._source.as_str(), RECEIVE | RECEIVE_MEDIA))
+            .map(|record| Ok((record._id, pending_receive(record)?)))
             .collect::<Result<Vec<_>>>()?;
-        for (id, job) in receive_jobs
+        for (id, (job, media)) in receive_jobs
             .into_iter()
-            .filter(|(_, job)| job.group_id == state.group_id)
+            .filter(|(_, (job, _))| job.group_id == state.group_id)
         {
             if let Some(body) = &job.body {
                 if !group.terminated
@@ -458,7 +676,7 @@ impl MessageStore {
                     && group.member(&job.sender, job.revision)
                 {
                     let before = s.messages.len();
-                    group_message(
+                    let message = group_message(
                         &mut s,
                         &job.group_id,
                         &job.sender,
@@ -472,6 +690,47 @@ impl MessageStore {
                             Delivery::Delivered
                         },
                     )?;
+                    if let Some(encoded) = media {
+                        let data = wire::DataMessage::decode(encoded.0.as_slice())
+                            .map_err(|_| Error::Storage)?;
+                        let row = s
+                            .messages
+                            .iter()
+                            .find(|row| row.id == message)
+                            .ok_or(Error::State)?;
+                        if !attachment_matches_group(&s, row, &data)?
+                            || data.attachments.is_empty()
+                            || data.timestamp.is_some_and(|stamp| stamp != job.timestamp)
+                        {
+                            return Err(Error::Storage);
+                        }
+                        if s.messages.len() == before {
+                            // A repeated timestamp cannot replace a previously
+                            // authenticated message's pointer or turn text into media.
+                            let same = stored_media_data(&s, message)?
+                                .is_some_and(|previous| previous.attachments == data.attachments);
+                            if !same {
+                                s.retain_unknown(
+                                    "unsupported-group".into(),
+                                    job.timestamp,
+                                    &job.raw_envelope.0,
+                                )?;
+                                remove.insert(id);
+                                continue;
+                            }
+                        } else {
+                            let content = if job.outgoing {
+                                group_sent(job.timestamp, data, &[])
+                            } else {
+                                wire::Content {
+                                    data: Some(data),
+                                    ..Default::default()
+                                }
+                            };
+                            s.raw_content
+                                .insert(message, SecretBytes(content.encode_to_vec()));
+                        }
+                    }
                     if !job.outgoing && s.messages.len() > before {
                         promoted += 1;
                     }
@@ -513,12 +772,18 @@ impl MessageStore {
         let send_jobs = s
             .deferred
             .iter()
-            .filter(|record| record._source == SEND)
-            .map(|record| Ok((record._id, decode::<PendingSend>(record)?)))
+            .filter(|record| matches!(record._source.as_str(), SEND | SEND_MEDIA))
+            .map(|record| {
+                Ok((
+                    record._id,
+                    record._source == SEND_MEDIA,
+                    decode::<PendingSend>(record)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
-        for (id, job) in send_jobs
+        for (id, media, job) in send_jobs
             .into_iter()
-            .filter(|(_, job)| job.group_id == state.group_id)
+            .filter(|(_, _, job)| job.group_id == state.group_id)
         {
             let row = s
                 .messages
@@ -544,7 +809,35 @@ impl MessageStore {
                 remove.insert(id);
                 continue;
             }
-            let data = payload(&group, &body, timestamp, &self.account.profile[..]);
+            let mut data = payload(&group, &body, timestamp, &self.account.profile[..]);
+            if media {
+                // A distinct deferred tag keeps older clients from treating a
+                // pending media send as text and fails closed on a missing pointer.
+                let previous = stored_media_data(&s, job.message)?.ok_or(Error::Storage)?;
+                let row = s
+                    .messages
+                    .iter()
+                    .find(|row| row.id == job.message)
+                    .ok_or(Error::State)?;
+                if !attachment_matches_group(&s, row, &previous)? || previous.attachments.len() != 1
+                {
+                    return Err(Error::Storage);
+                }
+                let pointer = wire::AttachmentPointer::decode(previous.attachments[0].as_slice())
+                    .map_err(|_| Error::Storage)?;
+                attachments::validate_pointer(&pointer, MAX_OUTBOUND_MEDIA_BYTES)?;
+                data.attachments = previous.attachments;
+                if body.is_empty() {
+                    data.body = None;
+                }
+                // Store the current group context with the same immutable
+                // transit pointer. The accepted roster is recorded by the
+                // existing final-fanout sent transcript.
+                s.raw_content.insert(
+                    job.message,
+                    SecretBytes(group_sent(timestamp, data.clone(), &[]).encode_to_vec()),
+                );
+            }
             if members.is_empty() {
                 s.add_queue(
                     self.account.aci,
@@ -595,8 +888,8 @@ impl MessageStore {
         let mut withheld = Vec::new();
         for record in &s.deferred {
             match record._source.as_str() {
-                RECEIVE => {
-                    let job = decode::<PendingReceive>(record)?;
+                RECEIVE | RECEIVE_MEDIA => {
+                    let (job, _) = pending_receive(record)?;
                     if job.group_id == *id {
                         withheld.push((job.timestamp, SecretBytes(job.raw_envelope.0.clone())));
                         remove.insert(record._id);
@@ -605,7 +898,7 @@ impl MessageStore {
                 REFRESH if decode::<GroupId>(record)? == *id => {
                     remove.insert(record._id);
                 }
-                SEND => {
+                SEND | SEND_MEDIA => {
                     let job = decode::<PendingSend>(record)?;
                     if job.group_id == *id {
                         if let Some(row) = s.messages.iter_mut().find(|row| row.id == job.message) {
@@ -647,6 +940,20 @@ impl MessageStore {
             self.commit(seq, &s)?;
         }
         Ok(())
+    }
+
+    pub fn group_media_upload_authorized(&self, id: u64) -> Result<bool> {
+        let (_, s) = self.load()?;
+        let job = s
+            .outbox
+            .iter()
+            .find(|job| job.id == id)
+            .ok_or(Error::State)?;
+        if job.kind != QueueKind::MediaUpload || job.state != Delivery::Ready {
+            return Err(Error::State);
+        }
+        Ok(media_upload_group(&s, job)?
+            .is_some_and(|group| group.allowed(&self.account.aci.service_id_string())))
     }
 
     pub fn group_send_authorized(&self, job: u64) -> Result<bool> {
@@ -774,37 +1081,34 @@ impl MessageStore {
             .find(|row| {
                 row.peer == peer
                     && row.outgoing
-                    && s.outbox.iter().any(|q| {
-                        q.message == Some(row.id)
-                            && q.kind == QueueKind::GroupText
-                            && matches!(
-                                q.state,
-                                Delivery::Failed | Delivery::Uncertain | Delivery::Paused
-                            )
-                            && queued_context(q)
-                                .is_ok_and(|ctx| group.revision == Some(ctx.revision))
-                    })
+                    && s.outbox
+                        .iter()
+                        .any(|job| job.message == Some(row.id) && retryable_group_job(job, &group))
             })
             .ok_or(Error::State)?
             .id;
         let jobs = s
             .outbox
             .iter()
-            .filter(|q| {
-                q.message == Some(message)
-                    && q.kind == QueueKind::GroupText
+            .filter(|job| {
+                job.message == Some(message)
+                    && matches!(job.kind, QueueKind::GroupText | QueueKind::MediaUpload)
                     && matches!(
-                        q.state,
+                        job.state,
                         Delivery::Failed | Delivery::Uncertain | Delivery::Paused
                     )
             })
-            .map(|q| Ok((q.id, q.prepared_complete, queued_context(q)?)))
+            .map(|job| {
+                // A partially attempted fanout keeps its exact group revision;
+                // an unlocated upload has no recipient roster and can be
+                // retried before normal fresh GroupV2 authorization.
+                if !retryable_group_job(job, &group) {
+                    return Err(Error::Unsupported);
+                }
+                Ok((job.id, job.prepared_complete))
+            })
             .collect::<Result<Vec<_>>>()?;
-        for (id, ready, ctx) in jobs {
-            // Never resume a partial send with a different group revision.
-            if group.revision != Some(ctx.revision) {
-                return Err(Error::Unsupported);
-            }
+        for (id, ready) in jobs {
             s.set_state(
                 id,
                 if ready {
@@ -857,16 +1161,9 @@ impl MessageStore {
                 .collect();
             let can_retry = group.allowed(&own)
                 && rows.iter().any(|row| {
-                    s.outbox.iter().any(|q| {
-                        q.message == Some(row.id)
-                            && q.kind == QueueKind::GroupText
-                            && matches!(
-                                q.state,
-                                Delivery::Failed | Delivery::Uncertain | Delivery::Paused
-                            )
-                            && queued_context(q)
-                                .is_ok_and(|ctx| group.revision == Some(ctx.revision))
-                    })
+                    s.outbox
+                        .iter()
+                        .any(|q| q.message == Some(row.id) && retryable_group_job(q, &group))
                 });
             output.push(GroupConversationView {
                 id: record._id,

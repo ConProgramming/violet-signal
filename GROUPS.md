@@ -1,4 +1,4 @@
-# Signal GroupV2 text conversations
+# Signal GroupV2 conversations
 
 The native linked-device app now learns GroupV2 context from authenticated
 incoming libsignal messages and authenticates group membership through
@@ -14,17 +14,17 @@ revisions. Pending invitees and banned members are never send destinations.
   are committed to the existing encrypted journal before acknowledgement.
   The group only appears as a conversation after authenticated service state
   establishes membership. A known current member must have joined by the
-  message revision before text becomes visible. If current state cannot
+  message revision before text or regular attachment pointers become visible. If current state cannot
   verify an older sender or revision, the original encrypted envelope remains
-  protected and unprojected. Decrypted text is discarded when the current
-  group service state refuses authorization. Legitimate historical messages from departed members require
+  protected and unprojected. Decrypted text and attachment metadata are
+  discarded when the current group service state refuses authorization. Legitimate historical messages from departed members require
   historical group-state verification.
 - Group title, opaque identifier, member roster and waiting messages are
   encrypted with the existing local message key. Typed group records occupy
   tagged existing journal records, preserving the earlier journal schema.
   Group titles and sender names appear only in the normal private Rune UI,
   with generic semantic control labels and local opaque conversation IDs.
-- Text is durably queued without guessing recipients. A fresh authenticated
+- Text and files are durably queued without guessing recipients. A fresh authenticated
   current roster fans out the same GroupContextV2 and timestamp through
   libsignal's independently encrypted per-device messages, using Signal's
   normal unicast group fallback. The recipient set excludes the linked
@@ -32,6 +32,18 @@ revisions. Pending invitees and banned members are never send destinations.
   account's other linked devices only after all member sends have been
   service-accepted. Inbound authenticated same-account transcripts use the
   same group processing path.
+- A group file first uses the same bounded encrypted CDN3 upload queue as
+  direct attachments. Membership is refreshed before upload. After an exact
+  CDN acknowledgement, the protected journal atomically records one immutable
+  pointer and a deferred group-media send, which obtains a fresh roster before
+  creating any recipient entries. Group jobs reuse the same pointer and the
+  standard per-member ratchet and linked-device sent transcript. Received
+  group-media pointers are retained encrypted until authorized membership is
+  verified; the existing download and media authentication pipeline opens them.
+  Pending media send/receive tags preserve the existing encrypted text record
+  formats. A rejected or interrupted pre-upload job requires explicit Retry or
+  Discard, and a completed pointer whose fresh roster refuses sending requires
+  a new explicit share. No new roster is selected after a partial fanout.
 - A group message becomes Sent only after all member send jobs have been
   service-accepted. All members' receipt states must advance for aggregate
   Delivered or Read. Partial failure or uncertainty is visible. Exact
@@ -39,20 +51,20 @@ revisions. Pending invitees and banned members are never send destinations.
   network transmission. Before a delayed or retried member send, the client
   refreshes membership and refuses a stale revision or removed recipient.
   It leaves previously attempted uncertain ciphertexts uncertain. It does
-  not automatically re-fanout partially sent text to a changed group.
+  not automatically re-fanout a partially sent message to a changed group.
 - Group notification events contain no title, member or message data and are
   emitted only after freshly authenticated incoming messages become durable
   visible rows. A hidden session may consume the event without opening a UI
   projection. The current trusted background capability is a separate
   integration.
 
-The current implementation supports foreground direct text in existing
-groups discovered through authenticated inbound content. Group creation,
-invite/join workflows, membership changes, historical group-state import,
-group attachments, stories, group calls, disappearing-group text handling,
-termination deletion semantics and the outbound sender-key optimization
-remain separate features. Group media and unsupported event types are
-retained in protected storage. Current group credentials require the
+The current implementation supports text and regular authenticated media in
+existing groups discovered through authenticated inbound content. Group
+creation, invite/join workflows, membership changes initiated by this client,
+historical group-state import, stories, group calls, disappearing-group
+handling, termination deletion semantics and the outbound sender-key
+optimization remain separate features. Unsupported event types are retained
+in protected storage. Current group credentials require the
 authenticated account's PNI. Accounts that use the PNI-less credential salt
 path need an additional provisioning integration. The unicast fallback
 performs conservative roster authorization checks for each member submission

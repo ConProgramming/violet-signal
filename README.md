@@ -3,8 +3,8 @@
 Native, independent Signal linked-device client for VioletOS. This source
 candidate provides the Rune inbox, contact lookup, foreground direct text
 messaging, durable encrypted outbox and inbound delivery/read state. It also
-supports receiving and opening authenticated direct media and long text, and
-sending privacy-padded encrypted files in direct chats. A
+supports receiving and opening authenticated direct and existing GroupV2
+media, long text, and privacy-padded encrypted file sending. A
 separate optional history link requests and restores supported direct-text
 history; it describes partial imports as partial.
 
@@ -33,11 +33,10 @@ receipts use the existing Violet app and encrypted Storage interfaces.
   background. Older runtimes use foreground-only messaging.
 - Normal in-place upgrades require trusted installer and credential migration
   work described in [UPGRADE.md](UPGRADE.md).
-- Existing GroupV2 text conversations are discovered from authenticated
-  incoming messages. Current membership and per-member delivery are checked
-  by the group transport described in [GROUPS.md](GROUPS.md). Direct outbound
-  files are supported. Group creation, group media, voice/video playback and
-  full historical archive fidelity remain separate work.
+- Existing GroupV2 conversations are discovered from authenticated incoming
+  messages. Current membership and per-member delivery for text and files
+  use the group transport described in [GROUPS.md](GROUPS.md). Group creation,
+  voice/video playback and full historical archive fidelity remain separate work.
 
 To link a fresh authorized installation, choose **Link this device**, grant
 network access as requested, and scan the one-time code from Signal's Linked
@@ -45,7 +44,7 @@ devices screen. Confirm on both devices. A failed or interrupted registration
 does not automatically retry an uncertain request; the app retains protected
 pending state with explicit recovery options.
 
-## Direct attachment import and send
+## Attachment import and send
 
 Violet does not currently expose a native system document picker to this
 app. On an authorized emulator, stage one explicitly selected local file:
@@ -56,7 +55,8 @@ python3 tools/import-attachment.py /path/to/document.pdf \
   --support-dir /path/to/emulator-support
 ```
 
-Open the intended direct chat or Note to Self, select **+**, review the
+Open the intended direct chat, permitted existing GroupV2 chat, or Note to Self,
+select **+**, review the
 filename and size, add an optional caption, then tap **Send file** to authorize
 queueing. Selection alone does not contact Signal or queue a message. Remove
 clears that import and the staging copy; the original host file is untouched.
@@ -71,7 +71,10 @@ encrypted file before returning queue success. The authenticated Signal v4
 upload-form API supplies CDN3 TUS authorization. The app validates the known
 Signal HTTPS origin, does not redirect credentials, verifies the acknowledged
 byte count, and only then commits the final pointer to the normal per-device
-Signal ratchet outbox. Note to Self uses the existing sent-sync path. Retrying
+Signal ratchet outbox. Note to Self uses the existing sent-sync path; group
+files reuse one uploaded pointer across freshly authenticated members. Group
+membership is refreshed before upload, again before creating per-member
+fanout, and before each delayed or retried member send. Retrying
 an interrupted upload preserves the encrypted bytes; a new upload form may
 leave an orphaned encrypted CDN object, but no recipient message is queued
 until an upload is confirmed. A queued or failed file can be discarded before
@@ -79,8 +82,8 @@ its upload is confirmed. Retrying an uncertain recipient send remains
 subject to the existing Signal outbox policy. The sender's protected local
 media cache retains the file if space permits.
 
-The feature currently supports direct files through the explicit import flow,
-CDN3 upload forms, and download/open of supported received formats. It still
+The feature supports direct and permitted GroupV2 files through the explicit
+import flow, CDN3 upload forms, and download/open of supported received formats. It still
 requires a system file picker or file-association integration for native
 physical-device selection, live linked-device upload validation, and larger
 media/streaming support. Tests use synthetic recipients, a mocked CDN transport,

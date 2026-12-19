@@ -244,3 +244,62 @@ pub async fn exercise_guest() -> Result<bool> {
     );
     Ok(existing)
 }
+
+/// A test-only discovered group on the deterministic synthetic Alice account.
+/// The synthetic sent context follows the normal deferred roster path; no
+/// network service or real linked-account state is used.
+pub fn known_group(store: &mut MessageStore) -> Result<u64> {
+    let alice = ServiceId::Aci(Aci::from(Uuid::from_bytes([0x31; 16])));
+    let bob = ServiceId::Aci(Aci::from(Uuid::from_bytes([0x32; 16])));
+    if store.own_aci() != alice {
+        return Err(Error::Invalid);
+    }
+    let key = [0x47; 32];
+    let (sequence, mut state) = store.load()?;
+    let stamp = state.timestamp(now()?)?;
+    let context = wire::GroupContextV2 {
+        master_key: Some(key.to_vec()),
+        revision: Some(1),
+        group_change: None,
+        delete_data: None,
+    };
+    groups::receive_group(
+        &mut state,
+        alice,
+        DeviceId::new(1).map_err(|_| Error::Invalid)?,
+        true,
+        false,
+        stamp,
+        &wire::DataMessage {
+            body: Some("Synthetic group discovery".into()),
+            group: Some(context.encode_to_vec()),
+            timestamp: Some(stamp),
+            ..Default::default()
+        },
+        b"synthetic group fixture envelope",
+    )?;
+    store.commit(sequence, &state)?;
+    let pending = store.next_group_fetch()?.ok_or(Error::State)?;
+    store.apply_group_state(GroupState {
+        group_id: pending.group_id,
+        title: "Synthetic group fixture".into(),
+        revision: 1,
+        members: [alice, bob]
+            .into_iter()
+            .map(|service_id| GroupMemberState {
+                service_id,
+                administrator: false,
+                joined_revision: 1,
+            })
+            .collect(),
+        announcements_only: false,
+        terminated: false,
+        disappearing_seconds: 0,
+    })?;
+    store
+        .group_conversations()?
+        .into_iter()
+        .find(|group| group.group_id == pending.group_id)
+        .map(|group| group.id)
+        .ok_or(Error::State)
+}
