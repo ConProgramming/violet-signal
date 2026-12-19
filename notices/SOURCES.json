@@ -1,0 +1,331 @@
+{
+  "texts": {
+    "libcrux-license.txt": {
+      "name": "libcrux-license",
+      "repository": "celabshq/libcrux",
+      "commit": "764247886d3fdd0868e9f3af5fc8120c2debfd94",
+      "path": "LICENSE",
+      "git_blob": "b9000b9bdcba593e73aa283f9a7a7b4cc16e3d26",
+      "sha256": "c517c468fc7f8d83319dd8b3743923f6891e0dfbaf7c57a874758c8f39b98564",
+      "file": "libcrux-license.txt"
+    },
+    "libcrux-license-mit.txt": {
+      "name": "libcrux-license-mit",
+      "repository": "celabshq/libcrux",
+      "commit": "764247886d3fdd0868e9f3af5fc8120c2debfd94",
+      "path": "LICENSE-MIT",
+      "git_blob": "e37060b8f11a166b0368a5144814fc081fbb3779",
+      "sha256": "e40d41f94826514279cc7648088180e19621f7acd281dd394a0534d535da51fd",
+      "file": "libcrux-license-mit.txt"
+    },
+    "partial-default-license.txt": {
+      "name": "partial-default-license",
+      "repository": "signalapp/partial-default",
+      "commit": "774357f231361adc5a52f9077a0756f0491ce37b",
+      "path": "LICENSE",
+      "git_blob": "be3f7b28e564e7dd05eaf59d64adba1a4065ac0e",
+      "sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+      "file": "partial-default-license.txt"
+    },
+    "partial-default-adapted-mit.txt": {
+      "name": "partial-default-adapted-mit",
+      "repository": "idanarye/rust-smart-default",
+      "commit": "084c5cd5ddc3ddb98cc005b48141ec34607ecf7a",
+      "path": "LICENSE",
+      "git_blob": "015f0b2fcc0854ef0cf9cac8e9e539f017f5d084",
+      "sha256": "f09111a2bf85257f1d098de0095ad77fd12649fbbe9a33c8a13e422848b601bb",
+      "file": "partial-default-adapted-mit.txt"
+    },
+    "tonic-license.txt": {
+      "name": "tonic-license",
+      "repository": "hyperium/tonic",
+      "commit": "6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d",
+      "path": "LICENSE",
+      "git_blob": "c7f571db6142050277458e1e29e9a6398c889567",
+      "sha256": "e24a56698aa6feaf3a02272b3624f9dc255d982970c5ed97ac4525a95056a5b3",
+      "file": "tonic-license.txt"
+    },
+    "canonical-mpl-2.0.txt": {
+      "name": "canonical-mpl-2.0",
+      "repository": "spdx/license-list-data",
+      "commit": "d685a936bed3dbdd9b668c51f5e0f467ed5d1bd5",
+      "path": "text/MPL-2.0.txt",
+      "git_blob": "ee6256cdb62a765749a71aae3abea32884301cd1",
+      "sha256": "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172",
+      "file": "canonical-mpl-2.0.txt"
+    },
+    "qrcodegen-source-mit.txt": {
+      "file": "qrcodegen-source-mit.txt",
+      "repository": "nayuki/QR-Code-generator",
+      "crate": "qrcodegen",
+      "version": "1.8.0",
+      "registry_git_commit": "720f62bddb7226106071d4728c292cb1df519ceb",
+      "path": "src/lib.rs",
+      "source_sha256": "a4546464799faaea27393dd60a24be08349618fb98333decbaf686d4c98ca410",
+      "source_range": "first complete license comment",
+      "sha256": "29dd69709492b2f774fc322f0c18835d26a481fb02cd225beff64e32675d5e76"
+    },
+    "partial-default-derive-attribution.txt": {
+      "file": "partial-default-derive-attribution.txt",
+      "repository": "signalapp/partial-default",
+      "crate": "partial-default-derive",
+      "version": "0.1.0",
+      "registry_git_commit": "774357f231361adc5a52f9077a0756f0491ce37b",
+      "path": "README.md",
+      "sha256": "512dda11a2f69d4a90cd2205dde7c113771d79bfaa6d130eda9bb512e76fb761"
+    }
+  },
+  "packages": {
+    "libcrux-hacl-rs-0.0.8": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "97ee551d9b8d0819a50b0de481e6a53914d58d1fff89b392f0fd8b878066f463",
+      "manifest_sha256": "7165dfb523cd3b11050b9e8bd00028c9ef65f365b424a66a0d480558236a5064",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/utils/hacl-rs"
+      }
+    },
+    "libcrux-hmac-0.0.11": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "d7f92240b4f18d5cc2ea24fd67c5fda319c02220bccb8ead294b39f1de263944",
+      "manifest_sha256": "e0167838b006cc23a1b74e8535879d5e9ccf532c8c412a3dc31d0c12ae33af75",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/algorithms/hmac"
+      }
+    },
+    "libcrux-intrinsics-0.0.11": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "8030d9236ae55f63ae88d52cbe528b36bd654918e9fcbe5fcf357395a410c0ab",
+      "manifest_sha256": "ff49d5c3c9119d2f9e1dac0b0440bba21fa8834c22670080db97cdd6bf60c3f7",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/utils/intrinsics"
+      }
+    },
+    "libcrux-macros-0.0.5": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "53ad01308a93d9ba66b6b77b596766a6dd1a38a62eecdfc5337bc0d320a13a2e",
+      "manifest_sha256": "e65440d73caeb6a67ec7e8d04b7ce3a35eb4a12e42736eda52469d86406e9f15",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/utils/macros"
+      }
+    },
+    "libcrux-ml-kem-0.0.13": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "39c44bacc9330cc97492ab535ac35edcb65085509e6643a9d17366eaf91f2949",
+      "manifest_sha256": "b4850ec620c634b9f629dd1ecd4bfc7574065f0baee0ab77d16c12d2b56133b1",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "libcrux-ml-kem"
+      }
+    },
+    "libcrux-platform-0.0.5": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "8b8e5a6facac729a89a4a665a4ed2b007fbe6994d82106deb637d5b4cfdec4e7",
+      "manifest_sha256": "c18beda63889f6acaaf32f7bab84e388b0bd38084c1a722723a41865e4b4d207",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/sys/platform"
+      }
+    },
+    "libcrux-secrets-0.0.9": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "620d7c4946a6bca70c07923417489b61a0b81f3cb299614b47ea4dd245b591af",
+      "manifest_sha256": "d02642462fe3a8c20f94910cc6e7c91b441ee7e25b202a485919066ebba3bb0a",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/utils/secrets"
+      }
+    },
+    "libcrux-sha2-0.0.11": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "4e64b97997dc1ce9a094ae81abbfa6c32372a34c3c0cc55528100a618bd801fa",
+      "manifest_sha256": "e87161b4fc434ac07903c927535370181fab98541a2145f883c9583d0dd48ebc",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/algorithms/sha2"
+      }
+    },
+    "libcrux-sha3-0.0.13": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "820f37a6e9c7ced5eeb3e8b48217ec0a23a950ca0ffadecfa0e55c837af36734",
+      "manifest_sha256": "6031d43d6bfafb6533abfc5fe02c1444dffaf7c7e8dbb09ca73827019b6848d9",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/algorithms/sha3"
+      }
+    },
+    "libcrux-traits-0.0.11": {
+      "license": "Apache-2.0",
+      "files": [
+        "libcrux-license.txt",
+        "libcrux-license-mit.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root notice and crate-declared Apache-2.0",
+      "registry_checksum": "14202d9a914ad4658ebbc78472a761819535f9915d32ff73f65af1d2097067fa",
+      "manifest_sha256": "84360067ecfe0e032b825efbb479af7458288e2ee72d93287eb823bca5eb0f3d",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "traits"
+      }
+    },
+    "hpke-rs-0.8.2": {
+      "license": "MPL-2.0",
+      "files": [
+        "canonical-mpl-2.0.txt"
+      ],
+      "reason": "Published Cargo crate declares MPL-2.0; exact monorepo commit lacks a package-specific MPL text; canonical SPDX text supplied",
+      "registry_checksum": "71858529ead3a265677a552bb20e19a69559908ae97788543b87a615dee34a20",
+      "manifest_sha256": "b0841af75a7ef134ab313a7565e23808aa102f512c712f38165fc2ba9f9745e1",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/protocols/hpke"
+      }
+    },
+    "hpke-rs-crypto-0.8.1": {
+      "license": "MPL-2.0",
+      "files": [
+        "canonical-mpl-2.0.txt"
+      ],
+      "reason": "Published Cargo crate declares MPL-2.0; exact monorepo commit lacks a package-specific MPL text; canonical SPDX text supplied",
+      "registry_checksum": "3098a45baa7fbe505aff749d1617c7a2ca3adcc3d76a766f531b59746a02b562",
+      "manifest_sha256": "0430e13b8d8c2fc963d219cbe4fd0358fdaa721098c3c3d3927cbaef13fedac2",
+      "vcs": {
+        "git": {
+          "sha1": "764247886d3fdd0868e9f3af5fc8120c2debfd94"
+        },
+        "path_in_vcs": "crates/protocols/hpke/traits"
+      }
+    },
+    "partial-default-derive-0.1.0": {
+      "license": "AGPL-3.0-only",
+      "files": [
+        "partial-default-license.txt",
+        "partial-default-adapted-mit.txt",
+        "partial-default-derive-attribution.txt"
+      ],
+      "reason": "Pinned upstream license and original MIT adapted-code attribution cited by published crate README",
+      "registry_checksum": "7459127d7a18cb202d418e4b7df1103ffd6d82a106e9b2091c250624c2ace70d",
+      "manifest_sha256": "990bb7f964ca4e62aa90701b8ff6c1f9be499f2aab6bd299a9b7790b5ffe80b9",
+      "vcs": {
+        "git": {
+          "sha1": "774357f231361adc5a52f9077a0756f0491ce37b"
+        },
+        "path_in_vcs": "derive"
+      }
+    },
+    "qrcodegen-1.8.0": {
+      "license": "MIT",
+      "files": [
+        "qrcodegen-source-mit.txt"
+      ],
+      "reason": "Complete copyright and MIT terms in published crate source header",
+      "registry_checksum": "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142",
+      "manifest_sha256": "be690e6ca4425553749cadec6ed133ac3fee49eebdaa60f821a34df4aa586132",
+      "vcs": {
+        "git": {
+          "sha1": "720f62bddb7226106071d4728c292cb1df519ceb"
+        }
+      }
+    },
+    "tonic-prost-0.14.6": {
+      "license": "MIT",
+      "files": [
+        "tonic-license.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root license",
+      "registry_checksum": "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0",
+      "manifest_sha256": "b5c6433586cd7372abe61329d065e5ccdacb106b721e6bef8e8b23a0bb20a07c",
+      "vcs": {
+        "git": {
+          "sha1": "6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d"
+        },
+        "path_in_vcs": "tonic-prost"
+      }
+    },
+    "tonic-prost-build-0.14.6": {
+      "license": "MIT",
+      "files": [
+        "tonic-license.txt"
+      ],
+      "reason": "Exact published crate monorepo commit root license",
+      "registry_checksum": "654e5643eff75d7f8c99197ce1440ed19a3474eada74c12bbac488b2cafdae27",
+      "manifest_sha256": "abb968aaa63ec3da0a22bc2b75ab4eea0ad63734352869db678a6c10e5aba778",
+      "vcs": {
+        "git": {
+          "sha1": "6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d"
+        },
+        "path_in_vcs": "tonic-prost-build"
+      }
+    }
+  }
+}

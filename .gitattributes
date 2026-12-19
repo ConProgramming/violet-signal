@@ -1,0 +1,3 @@
+# Preserve exact upstream license bytes, including their original spacing.
+notices/canonical-mpl-2.0.txt -whitespace
+notices/qrcodegen-source-mit.txt -whitespace

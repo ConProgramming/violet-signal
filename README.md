@@ -120,6 +120,10 @@ license notices. It produces `signal-aarch64.vbdl` and a digest-bound
 Store release flow. The build and packaging tools stop at local artifacts.
 The package tool refuses a third-party notice inventory with unresolved
 registry or Git notice entries.
+The reviewed supplemental notices and their exact package metadata, source
+pins and SHA-256 values are in [notices/SOURCES.json](notices/SOURCES.json).
+The collector verifies that each supplemental notice still applies to the
+locked crate before including it.
 The app source is AGPL-3.0-only; separately review the upstream libsignal,
 Rune, OpenCode, VioletOS, font and transitive dependency terms and provide the
 corresponding source and attribution with a distribution.

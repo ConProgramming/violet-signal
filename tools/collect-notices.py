@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Collect applicable package notices from the actual locked guest graph."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +47,9 @@ def main():
         "--filter-platform", "aarch64-unknown-linux-musl",
     ], cwd=ROOT, env=env))
     resolved = {node["id"] for node in meta["resolve"]["nodes"]}
+    supplemental = json.loads((ROOT / "notices/SOURCES.json").read_text())
+    lock = tomllib.loads((ROOT / "live-app/Cargo.lock").read_text())["package"]
+    lock_by_name = {(item["name"], item["version"]): item for item in lock}
     inventory = []
     missing = []
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +72,22 @@ def main():
                 nested = crate / "deps/boringssl/LICENSE"
                 if nested.is_file():
                     files.add(nested)
+            supplement = supplemental["packages"].get(f"{name}-{version}")
+            if supplement:
+                # Supplement only the exact locked package for which the
+                # original registry metadata and notice provenance were reviewed.
+                manifest = (crate / "Cargo.toml").read_bytes()
+                if (package.get("license") != supplement["license"] or
+                        lock_by_name[(name, version)].get("checksum") != supplement["registry_checksum"] or
+                        hashlib.sha256(manifest).hexdigest() != supplement["manifest_sha256"] or
+                        json.loads((crate / ".cargo_vcs_info.json").read_text()) != supplement["vcs"]):
+                    raise ValueError(f"Supplemental notice no longer matches package {name}")
+                for filename in supplement["files"]:
+                    path = ROOT / "notices" / filename
+                    data = safe_bytes(path)
+                    if data is None or hashlib.sha256(data).hexdigest() != supplemental["texts"][filename]["sha256"]:
+                        raise ValueError(f"Supplemental notice differs from audited text for {name}")
+                    files.add(path)
             names = []
             for path in sorted(files):
                 data = safe_bytes(path)
@@ -88,6 +109,7 @@ def main():
             if source and not names:
                 missing.append(f"{name}-{version}")
         writestr(archive, "inventory.json", json.dumps(inventory, indent=2) + "\n")
+        writestr(archive, "SUPPLEMENTAL-PROVENANCE.json", json.dumps(supplemental, indent=2) + "\n")
         writestr(archive, "REVIEW.txt",
                  "Resolve any dependency lacking local notice text before distribution.\n"
                  + "\n".join(missing) + "\n")
