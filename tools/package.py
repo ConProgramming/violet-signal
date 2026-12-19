@@ -13,13 +13,15 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIVATE = re.compile(rb"/Users/|/home/(?!runner/|build/)|Documents/ChatGPT|"
+PRIVATE = re.compile(rb"/Users/|(?<!/__build)/home/(?!runner/|build/)|Documents/ChatGPT|"
                      rb"\.codex/worktrees|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
                      rb"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{36,}", re.I)
 
 
 def check_private(data):
     private_values = [str(Path.home()).encode()]
+    if len(Path.home().name) >= 5:
+        private_values.append(Path.home().name.encode())
     private_values.extend(value.encode() for name, value in os.environ.items()
                           if len(value) >= 12 and re.search(
                               r"TOKEN|SECRET|PASSWORD|API.?KEY|ACCESS.?KEY", name, re.I))
