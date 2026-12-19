@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,18 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+PRIVATE = re.compile(rb"/Users/|/home/(?!runner/|build/)|Documents/ChatGPT|"
+                     rb"\.codex/worktrees|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
+                     rb"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{36,}", re.I)
+
+
+def check_private(data):
+    private_values = [str(Path.home()).encode()]
+    private_values.extend(value.encode() for name, value in os.environ.items()
+                          if len(value) >= 12 and re.search(
+                              r"TOKEN|SECRET|PASSWORD|API.?KEY|ACCESS.?KEY", name, re.I))
+    if PRIVATE.search(data) or any(value in data for value in private_values):
+        raise SystemExit("Private build-path or credential pattern found; packaging blocked")
 
 
 def digest(path):
@@ -29,11 +42,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     data = args.binary.read_bytes()
-    private = re.compile(rb"/Users/|/home/(?!runner/|build/)|Documents/ChatGPT|"
-                         rb"\.codex/worktrees|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
-                         rb"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{36,}", re.I)
-    if private.search(data) or str(Path.home()).encode() in data:
-        raise SystemExit("Private build-path or credential pattern found; packaging blocked")
+    check_private(data)
     sys.path.insert(0, str(args.violet_tools.resolve()))
     import elf_check
     details = elf_check.inspect(data, "aarch64")
@@ -45,6 +54,20 @@ def main():
         for item in archive.infolist():
             if Path(item.filename).is_absolute() or ".." in Path(item.filename).parts:
                 raise SystemExit("Invalid notice archive path")
+            if item.file_size > 2 * 1024 * 1024:
+                raise SystemExit("Unexpectedly large notice archive entry")
+            check_private(item.filename.encode())
+            check_private(archive.read(item))
+        inventory = json.loads(archive.read("inventory.json"))
+        unresolved = [item["package"] for item in inventory
+                      if item["source_kind"] in ("registry", "git") and not item["notice_files"]]
+        if unresolved:
+            raise SystemExit(f"Notice review incomplete for {len(unresolved)} dependencies")
+        for item in inventory:
+            for name in item["notice_files"]:
+                entry = f'{item["package"]}-{item["version"]}/{name}'
+                if entry not in archive.namelist():
+                    raise SystemExit("Notice inventory references a missing file")
     args.out.mkdir(parents=True, exist_ok=True)
     bundle = args.out / "signal-aarch64.vbdl"
     descriptor = args.out / "violet-install.json"
@@ -74,6 +97,8 @@ def main():
         }
         for name, source in notices.items():
             target = stage / "licenses" / name
+            if name != "third-party-notices.zip":
+                check_private(source.read_bytes())
             shutil.copyfile(source, target)
             target.chmod(0o644)
         subprocess.run([sys.executable, str(args.violet_tools / "vbundle.py"),

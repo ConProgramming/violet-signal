@@ -37,7 +37,10 @@ pending state with explicit recovery options.
 
 The exact dependency revisions are in [DEPENDENCIES.json](DEPENDENCIES.json).
 Prepare clean checkouts of libsignal, Rune and a VioletOS repository
-containing the two pinned PR heads. From this repository, run the dependency
+containing the two pinned PR heads and reviewed local Rune adapter commit.
+The adapter commit is part of the current local review series; a distribution
+requires its source to be reachable alongside the other pinned dependencies.
+From this repository, run the dependency
 setup tool with their paths:
 
 ```sh
@@ -115,6 +118,8 @@ The package contains a native `bin/signal` entry, the `net` capability, and
 license notices. It produces `signal-aarch64.vbdl` and a digest-bound
 `violet-install.json` fresh-install-only descriptor for the proposed native
 Store release flow. The build and packaging tools stop at local artifacts.
+The package tool refuses a third-party notice inventory with unresolved
+registry or Git notice entries.
 The app source is AGPL-3.0-only; separately review the upstream libsignal,
 Rune, OpenCode, VioletOS, font and transitive dependency terms and provide the
 corresponding source and attribution with a distribution.
