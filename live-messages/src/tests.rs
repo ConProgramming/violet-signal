@@ -1757,6 +1757,20 @@ fn outbound_file_upload_recovers_before_real_ratchet_and_decrypts_on_recipient()
                 time(100),
             )
             .unwrap();
+        // Even an authenticated peer guessing the timestamp cannot mark a
+        // file delivered before a CDN pointer or recipient send exists.
+        let stamp = alice.outbox_item(id).unwrap().timestamp.epoch_millis();
+        let (sequence, mut state) = alice.load().unwrap();
+        update_receipt(
+            &mut state,
+            alice.own_aci(),
+            target,
+            &[stamp],
+            Delivery::Delivered,
+        )
+        .unwrap();
+        alice.commit(sequence, &state).unwrap();
+        assert_eq!(alice.messages().unwrap()[0].state, Delivery::Pending);
         assert!(alice.next_queued().unwrap().is_none());
         assert_eq!(
             alice.attachment_views().unwrap()[0].state,
@@ -1801,6 +1815,12 @@ fn outbound_file_upload_recovers_before_real_ratchet_and_decrypts_on_recipient()
         assert!(
             alice
                 .finish_media_upload(id, 2, "wrong-storage", time(120))
+                .is_err()
+        );
+        assert!(alice.next_queued().unwrap().is_none());
+        assert!(
+            alice
+                .finish_media_upload(id, 3, "invalid/object", time(120))
                 .is_err()
         );
         assert!(alice.next_queued().unwrap().is_none());

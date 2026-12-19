@@ -394,6 +394,15 @@ impl MessageStore {
         if job.state != Delivery::Ready || cdn != 3 {
             return Err(Error::State);
         }
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || timestamp.epoch_millis() == 0
+        {
+            return Err(Error::Invalid);
+        }
         let (mut content, mut pointer) = pending_pointer(job)?;
         let blob = self.upload_blob(job, &pointer)?;
         pointer.cdn_number = Some(cdn);
