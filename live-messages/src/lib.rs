@@ -2221,6 +2221,7 @@ fn sent_content(target: ServiceId, timestamp: u64, data: wire::DataMessage) -> w
                 message: Some(data),
                 expiration_start: Some(timestamp),
                 recipient_update: Some(false),
+                unidentified_status: Vec::new(),
             }),
             ..Default::default()
         }),
@@ -2361,7 +2362,9 @@ fn submit_in(s: &mut Journal, id: u64, own: ServiceId) -> Result<()> {
     {
         let content = wire::Content::decode(wire::unpad(&q.payload.0).ok_or(Error::State)?)
             .map_err(|_| Error::State)?;
-        Some((q.timestamp, groups::group_sent(q.timestamp, content.data.ok_or(Error::State)?)))
+        let recipients = s.outbox.iter().filter(|other| other.kind == QueueKind::GroupText
+            && other.message == q.message).map(|other| service(&other.target)).collect::<Result<Vec<_>>>()?;
+        Some((q.timestamp, groups::group_sent(q.timestamp, content.data.ok_or(Error::State)?, &recipients)))
     } else {
         None
     };

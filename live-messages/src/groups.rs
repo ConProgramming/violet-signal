@@ -547,7 +547,7 @@ impl MessageStore {
                     self.account.aci,
                     timestamp,
                     QueueKind::Sync,
-                    group_sent(timestamp, data),
+                    group_sent(timestamp, data, &[]),
                     None,
                 )?;
                 s.messages
@@ -778,6 +778,8 @@ impl MessageStore {
                                 q.state,
                                 Delivery::Failed | Delivery::Uncertain | Delivery::Paused
                             )
+                            && queued_context(q)
+                                .is_ok_and(|ctx| group.revision == Some(ctx.revision))
                     })
             })
             .ok_or(Error::State)?
@@ -917,7 +919,11 @@ fn refuse_stale_fanout(s: &mut Journal, group: &GroupRecord, own: &str) -> Resul
     Ok(!refused.is_empty())
 }
 
-pub(super) fn group_sent(timestamp: u64, data: wire::DataMessage) -> wire::Content {
+pub(super) fn group_sent(
+    timestamp: u64,
+    data: wire::DataMessage,
+    recipients: &[ServiceId],
+) -> wire::Content {
     wire::Content {
         sync: Some(wire::SyncMessage {
             sent: Some(wire::SyncSent {
@@ -927,6 +933,16 @@ pub(super) fn group_sent(timestamp: u64, data: wire::DataMessage) -> wire::Conte
                 message: Some(data),
                 expiration_start: Some(timestamp),
                 recipient_update: Some(false),
+                unidentified_status: recipients
+                    .iter()
+                    .map(|target| wire::UnidentifiedDeliveryStatus {
+                        destination: None,
+                        destination_binary: Some(target.service_id_binary()),
+                        // Group fanout uses the authenticated unsealed delivery
+                        // fallback. Linked devices need the actual accepted roster.
+                        unidentified: Some(false),
+                    })
+                    .collect(),
             }),
             ..Default::default()
         }),

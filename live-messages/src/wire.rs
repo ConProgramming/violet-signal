@@ -142,6 +142,17 @@ pub struct SyncSent {
     pub expiration_start: Option<u64>,
     #[prost(bool, optional, tag = "6")]
     pub recipient_update: Option<bool>,
+    #[prost(message, repeated, tag = "5")]
+    pub unidentified_status: Vec<UnidentifiedDeliveryStatus>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct UnidentifiedDeliveryStatus {
+    #[prost(string, optional, tag = "3")]
+    pub destination: Option<String>,
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub destination_binary: Option<Vec<u8>>,
+    #[prost(bool, optional, tag = "2")]
+    pub unidentified: Option<bool>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct SyncContacts {

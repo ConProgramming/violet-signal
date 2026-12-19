@@ -73,6 +73,25 @@ fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
         assert!(groups[0].can_send && groups[0].unread == 1);
         assert!(alice.next_group_fetch().unwrap().is_none());
         assert_eq!(alice.receive(&raw, time(200)).await.unwrap(), ReceiveOutcome::Duplicate);
+        // Even a sender who learns the group key cannot become a member by
+        // placing the correct GroupContextV2 inside a valid pairwise message.
+        let outsider_f = Fixture::new(74, 1, None, root.public_key, false);
+        let mut outsider = outsider_f.open();
+        let (sequence, mut forged) = outsider.load().unwrap();
+        let outsider_stamp = time(250).epoch_millis();
+        let outsider_job = forged.add_queue(alice.own_aci(), outsider_stamp, QueueKind::Text,
+            wire::Content { data: Some(wire::DataMessage {
+                body: Some("Synthetic outsider group injection".into()), timestamp: Some(outsider_stamp),
+                group: Some(context.encode_to_vec()), ..Default::default()
+            }), ..Default::default() }, None).unwrap();
+        outsider.commit(sequence, &forged).unwrap();
+        let wire = outsider.prepare_queued(outsider_job, &[bundle(&alice, ServiceIdKind::Aci, true)]).await.unwrap();
+        let raw = envelope(outsider.own_aci(), outsider.own_device_id(), alice.own_aci(),
+            Timestamp::from_epoch_millis(outsider_stamp), &wire[0], 96);
+        alice.receive(&raw, time(260)).await.unwrap();
+        assert_eq!(alice.apply_group_state(synthetic_group_state(key, 2, &members, false)).unwrap(), 0);
+        assert_eq!(alice.group_conversations().unwrap()[0].messages.len(), 1);
+        assert_eq!(alice.ui_snapshot_with_attachments().unwrap().4, 1);
         let message = alice.queue_group_text(id, "Synthetic outbound group message", time(300)).unwrap();
         // No members are inferred from the sender or contact list. The queue
         // has no group ciphertext jobs until the service snapshot is applied.
@@ -103,6 +122,11 @@ fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
         }).collect::<Vec<_>>();
         assert_eq!(sync_jobs.len(), 1, "one linked-device group transcript for the complete fanout");
         assert!(sync_jobs[0].1.destination.is_none() && sync_jobs[0].1.destination_binary.is_none());
+        let sync_recipients = sync_jobs[0].1.unidentified_status.iter().map(|recipient| {
+            assert_eq!(recipient.unidentified, Some(false));
+            wire::service_id(recipient.destination.as_deref(), recipient.destination_binary.as_deref()).unwrap()
+        }).collect::<BTreeSet<_>>();
+        assert_eq!(sync_recipients, [bob.own_aci(), carol.own_aci()].into_iter().collect());
         let sync = alice.outbox_item(sync_jobs[0].0).unwrap();
         let prepared = alice.prepare_queued(sync.id, &[bundle(&linked, ServiceIdKind::Aci, true)]).await.unwrap();
         let raw = envelope(alice.own_aci(), alice.own_device_id(), linked.own_aci(), sync.timestamp, &prepared[0], 95);
