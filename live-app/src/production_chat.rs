@@ -902,7 +902,12 @@ mod tests {
         assert!(engine.imported.is_none());
         assert_eq!(std::fs::read(stage.join("signal.attach-in")).unwrap(), payload);
         assert!(engine.snapshot().conversations.is_empty());
-        assert!(engine.contacts().is_empty());
+        assert!(engine.projection.contacts.is_empty());
+        // Note to Self is a constant action in the public contact interface;
+        // it contains no account identity or retained contact projection.
+        let contacts = engine.contacts();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].id, SELF_CONTACT_ID);
         // A transport must actually be present to remain in the hidden loop.
         assert!(!engine.poll_background());
 
