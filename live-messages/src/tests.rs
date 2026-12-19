@@ -46,6 +46,9 @@ fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
         let mut bob = bob_f.open();
         let mut carol = carol_f.open();
         let mut linked = linked_f.open();
+        for fixture in [&mut alice, &mut bob, &mut carol, &mut linked] {
+            fixture.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        }
         let members = [alice.own_aci(), bob.own_aci(), carol.own_aci()];
         let key = [44; 32];
         let stamp = time(100).epoch_millis();
@@ -141,7 +144,7 @@ fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
             .unwrap();
         outsider.commit(sequence, &forged).unwrap();
         let wire = outsider
-            .prepare_queued(outsider_job, &[bundle(&alice, ServiceIdKind::Aci, true)])
+            .prepare_queued(outsider_job, &[bundle(&alice, ServiceIdKind::Aci, false)])
             .await
             .unwrap();
         let raw = envelope(
