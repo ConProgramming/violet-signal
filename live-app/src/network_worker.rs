@@ -343,7 +343,7 @@ async fn online(
 }
 
 /// Drive one durable work item at a time, keeping direct/group sends, authenticated
-/// group refresh, outbound attachment upload and inbound downloads on one engine.
+/// outbound attachment upload, inbound downloads and group refresh on one engine.
 async fn process_next_work(
     connection: &MessagingConnection,
     account: &LinkedAccount,
@@ -351,9 +351,9 @@ async fn process_next_work(
     events: &mpsc::Sender<Event>,
 ) -> WorkResult<bool> {
     if send_next(connection, account, store, events).await? { return Ok(true); }
-    if refresh_next_group(connection, account, store, events).await? { return Ok(true); }
     if upload_next_attachment(connection, store, events).await? { return Ok(true); }
-    download_next_attachment(connection, store).await
+    if download_next_attachment(connection, store).await? { return Ok(true); }
+    refresh_next_group(connection, account, store, events).await
 }
 
 async fn initialize(

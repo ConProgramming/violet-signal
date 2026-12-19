@@ -237,10 +237,11 @@ impl ChatState {
             preview.clear();
         }
         self.backend.attachments.clear();
+        self.backend.compose_attachment = None;
         for intent in &mut self.intents {
             match intent {
                 Intent::OpenOrCreate { recipient } => recipient.zeroize(),
-                Intent::Send { text, .. } => text.zeroize(),
+                Intent::Send { text, .. } | Intent::SendAttachment { text, .. } => text.zeroize(),
                 _ => {}
             }
         }
