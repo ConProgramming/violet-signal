@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Actual linked-account adapter for the reusable Rune chat controller.
+//! No demo contacts or messages are synthesized here.
+use crate::history_worker::{
+    merge_history, open_completed_history, pending, prepare_history_conversations,
+};
+use crate::{
+    account_store::{AccountStore, Status},
+    network_worker::{Command, Event, NetworkWorker, SharedStore, now_ms},
+};
+use libsignal_protocol::{ServiceId, Timestamp};
+use signal_history_transfer::history_store::HistoryStore;
+use signal_live_link::LinkedAccount;
+use signal_live_messages::{
+    AttachmentId, AttachmentKind, AttachmentState as StoredAttachmentState, AttachmentView,
+    ContactView, ConversationView, Delivery as StoredDelivery, Error as StoreError, MessageStore,
+    OutboxItem,
+};
+use signal_runechat::model::{
+    Attachment, AttachmentPreview, AttachmentState, BackendStatus, ChatEngine, Contact,
+    Conversation, Delivery, Intent, Message, Outcome, Snapshot,
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroize;
+
+const MAX_TEXT_BYTES: usize = signal_live_messages::MAX_INLINE_TEXT_BYTES;
+const VISIBLE_HISTORY: usize = 250;
+const SELF_CONTACT_ID: u64 = u64::MAX;
+
+fn load_account() -> Result<LinkedAccount, String> {
+    let record = AccountStore::open()?
+        .load()?
+        .filter(|record| record.status() == Status::Linked)
+        .ok_or_else(|| "This device does not have a linked account".to_owned())?;
+    LinkedAccount::decode(record.bytes())
+        .map_err(|_| "The protected account could not be opened".to_owned())
+}
+
+fn delivery(state: StoredDelivery) -> Delivery {
+    match state {
+        StoredDelivery::Pending | StoredDelivery::Ready => Delivery::Pending,
+        StoredDelivery::Paused => Delivery::Paused,
+        StoredDelivery::Failed => Delivery::Failed,
+        StoredDelivery::Uncertain => Delivery::Uncertain,
+        StoredDelivery::Submitted => Delivery::Sent,
+        StoredDelivery::Delivered => Delivery::Delivered,
+        StoredDelivery::Read => Delivery::Read,
+    }
+}
+
+fn time_label(timestamp: u64, zone: &str) -> String {
+    let utc = i64::try_from(timestamp / 1000).unwrap_or(i64::MAX);
+    let Some(local) = violet::time::local(zone, utc) else {
+        return String::new();
+    };
+    let today = violet::time::local(zone, violet::time::now_utc());
+    if today.is_some_and(|today| {
+        (today.year, today.month, today.day) == (local.year, local.month, local.day)
+    }) {
+        local.time()
+    } else if today.is_some_and(|today| today.year == local.year) {
+        format!("{}/{}  {}", local.month, local.day, local.time())
+    } else {
+        format!(
+            "{}/{}/{}  {}",
+            local.month,
+            local.day,
+            local.year,
+            local.time()
+        )
+    }
+}
+
+fn attachment_detail(view: &AttachmentView) -> String {
+    let kind = match view.kind {
+        AttachmentKind::LongText => "Full text",
+        AttachmentKind::Image => "Image",
+        AttachmentKind::Text => "Text file",
+        AttachmentKind::Audio => "Audio",
+        AttachmentKind::Video => "Video",
+        AttachmentKind::Document => "File",
+    };
+    match view.size {
+        Some(size) if size >= 1024 * 1024 => {
+            format!("{kind} · {:.1} MB", size as f64 / (1024. * 1024.))
+        }
+        Some(size) if size >= 1024 => format!("{kind} · {} KB", (size + 512) / 1024),
+        Some(size) => format!("{kind} · {size} B"),
+        None => kind.to_owned(),
+    }
+}
+fn attachment_projection(view: &AttachmentView) -> Attachment {
+    let state = match view.state {
+        StoredAttachmentState::Remote => AttachmentState::Remote,
+        StoredAttachmentState::Queued => AttachmentState::Queued,
+        StoredAttachmentState::Downloaded => AttachmentState::Downloaded,
+        StoredAttachmentState::Failed => AttachmentState::Failed,
+        StoredAttachmentState::Unavailable => AttachmentState::Unavailable,
+    };
+    Attachment {
+        message: view.id.message,
+        index: view.id.index,
+        name: view.name.clone(),
+        detail: attachment_detail(view),
+        state,
+        full_text: view.kind == AttachmentKind::LongText,
+    }
+}
+fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        source: "Linked Signal device".into(),
+        conversations: Vec::new(),
+        can_create_conversation: false,
+    }
+}
+
+struct Projection {
+    snapshot: Snapshot,
+    contacts: Vec<ContactView>,
+    attachments: Vec<Attachment>,
+    unsupported_groups: usize,
+    targets: HashMap<u64, ServiceId>,
+    retry_jobs: HashMap<u64, u64>,
+}
+
+impl Projection {
+    fn empty() -> Self {
+        Self {
+            snapshot: empty_snapshot(),
+            contacts: Vec::new(),
+            attachments: Vec::new(),
+            unsupported_groups: 0,
+            targets: HashMap::new(),
+            retry_jobs: HashMap::new(),
+        }
+    }
+
+    fn new(
+        conversations: Vec<ConversationView>,
+        contacts: Vec<ContactView>,
+        queued: Vec<OutboxItem>,
+        zone: &str,
+    ) -> Self {
+        let mut result = Self::empty();
+        result.contacts = contacts;
+        result.snapshot.can_create_conversation = true;
+        for conversation in &conversations {
+            result.targets.insert(conversation.id, conversation.target);
+            // Only a locally visible failed send may enable Retry. Hidden
+            // contact sync, receipts, and sent transcripts remain backend work.
+            let retry = queued.iter().find(|job| {
+                job.target == conversation.target
+                    && job.message_id.is_some()
+                    && matches!(
+                        job.state,
+                        StoredDelivery::Paused | StoredDelivery::Failed | StoredDelivery::Uncertain
+                    )
+            });
+            if let Some(job) = retry {
+                result.retry_jobs.insert(conversation.id, job.id);
+            }
+            let messages = conversation
+                .messages
+                .iter()
+                .skip(conversation.messages.len().saturating_sub(VISIBLE_HISTORY))
+                .map(|message| Message {
+                    id: message.id,
+                    mine: message.mine,
+                    text: message.text.clone(),
+                    timestamp: time_label(message.timestamp, zone),
+                    delivery: delivery(message.delivery),
+                })
+                .collect();
+            result.snapshot.conversations.push(Conversation {
+                id: conversation.id,
+                name: conversation.name.clone(),
+                messages,
+                unread: conversation.unread,
+                can_send: true,
+                can_pause: false,
+                can_retry: retry.is_some(),
+            });
+        }
+        result
+    }
+}
+
+impl Drop for Projection {
+    fn drop(&mut self) {
+        for conversation in &mut self.snapshot.conversations {
+            conversation.name.zeroize();
+            for message in &mut conversation.messages {
+                message.text.zeroize();
+            }
+        }
+    }
+}
+
+pub struct ProductionEngine {
+    store: SharedStore,
+    projection: Projection,
+    network: Option<NetworkWorker>,
+    status: BackendStatus,
+    resolving: bool,
+    navigation: Option<Result<u64, String>>,
+    zone: &'static str,
+    own_target: ServiceId,
+    preview: Option<AttachmentPreview>,
+    history: Option<HistoryStore>,
+    history_focus: Option<u64>,
+}
+
+impl ProductionEngine {
+    pub fn open(network_allowed: bool) -> Result<Self, String> {
+        if pending()? {
+            return Err("History restore pending".into());
+        }
+        let account = load_account()?;
+        let own_target = signal_live_messages::parse_recipient(account.aci())
+            .map_err(|error| error.to_string())?;
+        let history = open_completed_history(&account)?;
+        let mut messages = MessageStore::open(&account).map_err(|error| error.to_string())?;
+        if let Some(history) = &history {
+            prepare_history_conversations(history, &mut messages, None)?;
+        }
+        let store = Arc::new(Mutex::new(messages));
+        let city = violet::sys("get time.city")
+            .parse::<usize>()
+            .unwrap_or_default();
+        let mut engine = Self {
+            store,
+            projection: Projection::empty(),
+            network: None,
+            status: BackendStatus::Offline,
+            resolving: false,
+            navigation: None,
+            zone: violet::time::zone(city),
+            own_target,
+            preview: None,
+            history,
+            history_focus: None,
+        };
+        engine.refresh_projection()?;
+        if network_allowed {
+            engine.start_network(account);
+        }
+        Ok(engine)
+    }
+
+    fn refresh_projection(&mut self) -> Result<(), String> {
+        let (mut conversations, contacts, queued, attachments, unsupported_groups) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "Protected message storage is unavailable")?;
+            store
+                .ui_snapshot_with_attachments()
+                .map_err(|error| error.to_string())?
+        };
+        merge_history(
+            self.history.as_ref(),
+            &mut conversations,
+            self.history_focus,
+        )?;
+        self.projection = Projection::new(conversations, contacts, queued, self.zone);
+        if self.history.is_some() {
+            self.projection.snapshot.source = "Linked Signal · recent restored history".into();
+        }
+        self.projection.attachments = attachments.iter().map(attachment_projection).collect();
+        self.projection.unsupported_groups = unsupported_groups;
+        if self.preview.as_ref().is_some_and(|preview| {
+            !self.projection.attachments.iter().any(|a| {
+                a.message == preview.message
+                    && a.index == preview.index
+                    && a.state == AttachmentState::Downloaded
+            })
+        }) {
+            self.clear_preview();
+        }
+        for conversation in &mut self.projection.snapshot.conversations {
+            if self.projection.targets.get(&conversation.id) == Some(&self.own_target) {
+                conversation.name = "Note to Self".into();
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_preview(&mut self) {
+        if let Some(mut old) = self.preview.take() {
+            old.clear();
+        }
+    }
+    fn stop_on_storage_error(&mut self) {
+        self.clear_preview();
+        drop(self.network.take());
+        self.status = BackendStatus::Error;
+        self.resolving = false;
+    }
+
+    fn store_action<T>(
+        &mut self,
+        operation: impl FnOnce(&mut MessageStore) -> Result<T, StoreError>,
+    ) -> Result<T, String> {
+        let result = match self.store.lock() {
+            Ok(mut store) => operation(&mut store),
+            Err(_) => Err(StoreError::Storage),
+        };
+        if matches!(
+            result,
+            Err(StoreError::Storage | StoreError::Vault | StoreError::CommitUncertain)
+        ) {
+            self.stop_on_storage_error();
+        }
+        result.map_err(|error| error.to_string())
+    }
+
+    fn recover(&mut self) -> Result<(), String> {
+        self.stop_on_storage_error();
+        if pending()? {
+            return Err("History restore pending".into());
+        }
+        let account = load_account()?;
+        self.own_target = signal_live_messages::parse_recipient(account.aci())
+            .map_err(|error| error.to_string())?;
+        self.history = open_completed_history(&account)?;
+        let mut messages = MessageStore::open(&account).map_err(|error| error.to_string())?;
+        if let Some(history) = &self.history {
+            prepare_history_conversations(history, &mut messages, None)?;
+        }
+        self.store = Arc::new(Mutex::new(messages));
+        self.refresh_projection()?;
+        self.status = BackendStatus::Offline;
+        if violet::sys("consent net") == "allow" {
+            self.start_network(account);
+        }
+        Ok(())
+    }
+
+    fn start_network(&mut self, account: LinkedAccount) {
+        if self.network.is_none() {
+            self.status = BackendStatus::Connecting;
+            self.network = Some(NetworkWorker::start(account, Arc::clone(&self.store)));
+        }
+    }
+
+    fn wake(&self) {
+        // The durable outbox is scanned upon connection, so a full or closed
+        // transient wake channel can never lose a user's committed message.
+        if let Some(network) = &self.network {
+            let _ = network.command(Command::Wake);
+        }
+    }
+
+    fn target(&self, id: u64) -> Result<ServiceId, String> {
+        self.projection
+            .targets
+            .get(&id)
+            .copied()
+            .ok_or_else(|| "Conversation unavailable".into())
+    }
+
+    fn open_target(&mut self, target: ServiceId, label: Option<&str>) -> Result<Outcome, String> {
+        let id = self.store_action(|store| store.ensure_conversation(target, label))?;
+        self.refresh_projection()?;
+        Ok(Outcome::Open(id))
+    }
+
+    fn resolve(&mut self, input: &str) -> Result<Outcome, String> {
+        let input = input.trim();
+        if input.is_empty() || input.len() > 256 {
+            return Err("Enter a Signal contact".into());
+        }
+        if input.eq_ignore_ascii_case("Note to Self") {
+            return self.open_target(self.own_target, Some("Note to Self"));
+        }
+        if let Ok(target) = signal_live_messages::parse_recipient(input) {
+            return self.open_target(target, None);
+        }
+        if self.resolving {
+            return Err("A recipient lookup is already in progress".into());
+        }
+        let network = self.network.as_ref().ok_or("Signal is offline")?;
+        if !network.command(Command::Resolve(input.to_owned())) {
+            return Err("Signal is busy. Try again.".into());
+        }
+        self.navigation = None;
+        self.resolving = true;
+        Ok(Outcome::Pending)
+    }
+}
+
+impl ChatEngine for ProductionEngine {
+    fn snapshot(&self) -> Snapshot {
+        self.projection.snapshot.clone()
+    }
+    fn status(&self) -> BackendStatus {
+        self.status
+    }
+    fn contacts(&self) -> Vec<Contact> {
+        let contacts = self
+            .projection
+            .contacts
+            .iter()
+            .filter(|contact| contact.target != Some(self.own_target))
+            .map(|contact| Contact {
+                id: contact.id,
+                name: contact.name.clone(),
+                address_hint: contact.address_hint.clone(),
+            });
+        std::iter::once(Contact {
+            id: SELF_CONTACT_ID,
+            name: "Note to Self".into(),
+            address_hint: "Your linked devices".into(),
+        })
+        .chain(contacts)
+        .collect()
+    }
+    fn unsupported_groups(&self) -> usize {
+        self.projection.unsupported_groups
+    }
+    fn attachments(&self) -> Vec<Attachment> {
+        self.projection.attachments.clone()
+    }
+    fn attachment_preview(&self) -> Option<AttachmentPreview> {
+        self.preview.clone()
+    }
+    fn can_refresh(&self) -> bool {
+        true
+    }
+    fn max_text_bytes(&self) -> usize {
+        MAX_TEXT_BYTES
+    }
+    fn resolving_recipient(&self) -> bool {
+        self.resolving
+    }
+    fn take_navigation(&mut self) -> Option<Result<u64, String>> {
+        self.navigation.take()
+    }
+
+    fn dispatch(&mut self, intent: &Intent) -> Result<Outcome, String> {
+        match intent {
+            Intent::OpenOrCreate { recipient } => return self.resolve(recipient),
+            Intent::OpenContact { contact } => {
+                if *contact == SELF_CONTACT_ID {
+                    return self.open_target(self.own_target, Some("Note to Self"));
+                }
+                let chosen = self
+                    .projection
+                    .contacts
+                    .iter()
+                    .find(|entry| entry.id == *contact)
+                    .ok_or("Contact unavailable")?;
+                if let Some(target) = chosen.target {
+                    return self.open_target(target, None);
+                }
+                let address = zeroize::Zeroizing::new(chosen.address_hint.clone());
+                return self.resolve(&address);
+            }
+            Intent::Refresh => {
+                if self.status == BackendStatus::Error {
+                    self.recover()?;
+                }
+                // Only explicit user refresh creates a new contact request.
+                // Reconnects call ensure_contact_sync and never repeat an
+                // uncertain hidden send automatically.
+                self.store_action(|store| {
+                    store.queue_contact_request(Timestamp::from_epoch_millis(now_ms()))
+                })?;
+                if let Some(network) = &self.network {
+                    if !network.command(Command::Refresh) {
+                        return Err("Signal is busy. Try again.".into());
+                    }
+                } else if violet::sys("consent net") == "allow" {
+                    self.start_network(load_account()?);
+                }
+                self.refresh_projection()?;
+            }
+            Intent::MarkRead { conversation } => {
+                self.history_focus = Some(*conversation);
+                self.store_action(|store| store.mark_read(*conversation))?;
+                self.refresh_projection()?;
+                self.wake();
+            }
+            Intent::Send { conversation, text } => {
+                if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
+                    return Err("Message is empty or too large".into());
+                }
+                let target = self.target(*conversation)?;
+                self.store_action(|store| {
+                    store.queue_text(target, text, Timestamp::from_epoch_millis(now_ms()))
+                })?;
+                // A successful action means durable queue acceptance, even if
+                // the transport is currently offline. The controller may now
+                // clear its draft without risking lost messages.
+                self.wake();
+                if self.refresh_projection().is_err() {
+                    self.stop_on_storage_error();
+                }
+            }
+            Intent::Retry { conversation } => {
+                let job = *self
+                    .projection
+                    .retry_jobs
+                    .get(conversation)
+                    .ok_or("There is no interrupted send to retry")?;
+                self.store_action(|store| store.retry(job))?;
+                self.wake();
+                if self.refresh_projection().is_err() {
+                    self.stop_on_storage_error();
+                }
+            }
+            Intent::DownloadAttachment { message, index } => {
+                self.store_action(|store| {
+                    store.request_attachment(AttachmentId {
+                        message: *message,
+                        index: *index,
+                    })
+                })?;
+                self.wake();
+                self.refresh_projection()?;
+            }
+            Intent::OpenAttachment { message, index } => {
+                let data = self.store_action(|store| {
+                    store.read_attachment(AttachmentId {
+                        message: *message,
+                        index: *index,
+                    })
+                })?;
+                self.clear_preview();
+                self.preview = Some(signal_runechat::media::preview(
+                    *message,
+                    *index,
+                    &data.view.name,
+                    &data.view.mime,
+                    &attachment_detail(&data.view),
+                    &data.bytes,
+                ));
+            }
+            Intent::CloseAttachment => self.clear_preview(),
+            Intent::Pause { .. } => {
+                return Err("An attempted network delivery cannot be paused safely".into());
+            }
+        }
+        Ok(Outcome::Updated)
+    }
+
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        let mut update_projection = false;
+        if let Some(network) = &self.network {
+            while let Ok(event) = network.events.try_recv() {
+                match event {
+                    Event::Status(status) => {
+                        self.status = status;
+                        changed = true;
+                    }
+                    Event::Changed => update_projection = true,
+                    Event::Navigation(result) => {
+                        self.resolving = false;
+                        self.navigation = Some(result);
+                        update_projection = true;
+                    }
+                }
+            }
+            if network.is_finished() {
+                self.network = None;
+                if matches!(
+                    self.status,
+                    BackendStatus::Ready | BackendStatus::Connecting | BackendStatus::Loading
+                ) {
+                    self.status = BackendStatus::Offline;
+                }
+                if self.resolving {
+                    self.resolving = false;
+                    self.navigation =
+                        Some(Err("Signal disconnected during recipient lookup".into()));
+                }
+                changed = true;
+            }
+        }
+        if update_projection {
+            if self.refresh_projection().is_err() {
+                self.stop_on_storage_error();
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn next_wake(&self) -> Option<Duration> {
+        self.network.is_some().then(|| Duration::from_millis(100))
+    }
+}
+
+impl Drop for ProductionEngine {
+    fn drop(&mut self) {
+        self.clear_preview();
+        drop(self.network.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use signal_live_messages::{
+        MessageView, QueueKind,
+        fixture::{self, Peer},
+    };
+    use signal_runechat::controller::{ChatController, Input};
+
+    fn capture_fixture(pixels: &[u32], name: &str) {
+        let Some(directory) = std::env::var_os("VIOLET_CHAT_PROOF_DIR") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        let mut ppm = format!("P6\n{} {}\n255\n", violet::W, violet::H).into_bytes();
+        for pixel in pixels {
+            ppm.extend_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8]);
+        }
+        std::fs::write(directory.join(name), ppm).unwrap();
+    }
+
+    #[test]
+    fn real_delivery_projection_never_claims_unconfirmed_send() {
+        let target =
+            signal_live_messages::parse_recipient("11111111-2222-3333-4444-555555555555").unwrap();
+        let messages = vec![MessageView {
+            id: 1,
+            mine: true,
+            text: "test only".into(),
+            timestamp: 1,
+            delivery: StoredDelivery::Uncertain,
+            deleted: false,
+        }];
+        let conversations = vec![ConversationView {
+            id: 7,
+            target,
+            name: "Fixture".into(),
+            unread: 0,
+            messages,
+        }];
+        let queue = vec![OutboxItem {
+            id: 12,
+            message_id: Some(1),
+            target,
+            timestamp: Timestamp::from_epoch_millis(1),
+            kind: signal_live_messages::QueueKind::Text,
+            state: StoredDelivery::Uncertain,
+            device_ids: Vec::new(),
+            required_devices: Vec::new(),
+            urgent: true,
+        }];
+        let projection = Projection::new(conversations, Vec::new(), queue, "UTC0");
+        assert_eq!(
+            projection.snapshot.conversations[0].messages[0].delivery,
+            Delivery::Uncertain
+        );
+        assert!(projection.snapshot.conversations[0].can_retry);
+        assert_eq!(projection.retry_jobs.get(&7), Some(&12));
+    }
+
+    #[test]
+    fn rune_composer_commits_to_the_encrypted_signal_outbox() {
+        let root =
+            std::env::temp_dir().join(format!("violet-signal-rune-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let key = [0x42; 32];
+        let alice = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        let bob = fixture::open_host(&root, Peer::Bob, &key).unwrap();
+        let target = bob.own_aci();
+        let mut engine = ProductionEngine {
+            own_target: alice.own_aci(),
+            store: Arc::new(Mutex::new(alice)),
+            projection: Projection::empty(),
+            network: None,
+            status: BackendStatus::Offline,
+            resolving: false,
+            navigation: None,
+            zone: "UTC0",
+            preview: None,
+            history: None,
+            history_focus: None,
+        };
+        engine.refresh_projection().unwrap();
+        assert_eq!(engine.contacts()[0].name, "Note to Self");
+        let Outcome::Open(id) = engine.open_target(target, Some("Synthetic peer")).unwrap() else {
+            panic!("Expected an opened conversation");
+        };
+        assert_eq!(engine.max_text_bytes(), 2048);
+        assert!(
+            engine
+                .dispatch(&Intent::Send {
+                    conversation: id,
+                    text: "é".repeat(1025)
+                })
+                .is_err()
+        );
+        assert!(engine.store.lock().unwrap().queued().unwrap().is_empty());
+        let mut chat = ChatController::new(engine, "sigchatproof", Some(id));
+        let mut pixels = vec![0; violet::W * violet::H];
+        chat.render_pixels(&mut pixels).unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&chat.semantic_json()).unwrap();
+        let composer = tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|element| element["id"] == "signal.control.composer")
+            .unwrap();
+        let rect = composer["rect"].as_array().unwrap();
+        let x = (rect[0].as_i64().unwrap() + rect[2].as_i64().unwrap() / 2) as i32;
+        let y = (rect[1].as_i64().unwrap() + rect[3].as_i64().unwrap() / 2) as i32;
+        chat.input(Input::Down {
+            x,
+            y,
+            t_us: 100_000,
+        });
+        chat.input(Input::Up {
+            x,
+            y,
+            t_us: 130_000,
+        });
+        chat.tick();
+        assert!(chat.editing());
+        let body = "Synthetic Rune message é";
+        for ch in body.chars() {
+            chat.input(Input::Text(ch));
+        }
+        chat.render_pixels(&mut pixels).unwrap();
+        capture_fixture(&pixels, "rune-live-composer.ppm");
+        chat.input(Input::Submit);
+        chat.tick();
+        chat.render_pixels(&mut pixels).unwrap();
+        capture_fixture(&pixels, "rune-live-queued.ppm");
+        assert!(!chat.semantic_json().contains(body));
+        let mut store = chat.engine().store.lock().unwrap();
+        let queued = store.next_queued().unwrap().unwrap();
+        assert_eq!(queued.target, target);
+        assert_eq!(queued.kind, QueueKind::Text);
+        assert_eq!(store.messages().unwrap()[0].body, body);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let encrypted = runtime
+            .block_on(store.prepare_queued(queued.id, &[fixture::bundle(&bob).unwrap()]))
+            .unwrap();
+        assert_eq!(encrypted.len(), 1);
+        drop(store);
+        drop(chat);
+        let reopened = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        assert_eq!(reopened.messages().unwrap()[0].body, body);
+        assert_eq!(
+            reopened.next_queued().unwrap().unwrap().state,
+            StoredDelivery::Ready
+        );
+        drop(reopened);
+        drop(bob);
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(body.len())
+                    .any(|window| window == body.as_bytes())
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -1,0 +1,57 @@
+[package]
+name = "signal-live-messages"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[lib]
+doctest = false
+
+[features]
+default = ["linked-account"]
+linked-account = ["dep:signal-live-link", "dep:violet"]
+fixture = ["dep:violet", "dep:futures-executor"]
+
+[dependencies]
+libsignal-protocol = { path = "../libsignal/rust/protocol" }
+libsignal-core = { path = "../libsignal/rust/core" }
+signal-live-link = { path = "../live-link", optional = true }
+violet = { path = "../violet-sdk", default-features = false, optional = true }
+async-trait = "0.1"
+rand = "0.9.4"
+ring = "0.17"
+serde = {version = "1", features = ["derive"]}
+bincode = "1.3.3"
+prost = "0.14"
+uuid = {version = "1.5", features = ["serde"]}
+zeroize = {version = "1", features = ["derive"]}
+base64 = "0.22.1"
+aes = "0.9.1"
+cbc = { version = "0.2.1", features = ["alloc"] }
+
+futures-executor = {version="0.3",optional=true}
+
+[dev-dependencies]
+futures-executor = "0.3"
+
+[[bin]]
+name = "signal-message-proof"
+path = "src/bin/proof.rs"
+required-features = ["fixture"]
+
+[patch.crates-io]
+boring = { git = "https://github.com/signalapp/boring", tag = "signal-v5.4.0" }
+boring-sys = { git = "https://github.com/signalapp/boring", tag = "signal-v5.4.0" }
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 8
+panic = "abort"
+overflow-checks = true
+[profile.release.package.curve25519-dalek]
+overflow-checks = false
+[profile.release.package.sha2]
+overflow-checks = false
+[profile.release.package.hmac]
+overflow-checks = false

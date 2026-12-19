@@ -1,0 +1,9 @@
+/libsignal
+/rune
+/violet-sdk
+/violet-rune
+/target
+/.cargo
+/.build
+/dist
+**/__pycache__

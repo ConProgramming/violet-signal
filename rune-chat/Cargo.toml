@@ -1,0 +1,50 @@
+[package]
+name = "signal-runechat"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+libc = "0.2"
+rune-codecs = { path = "../rune/crates/rune-codecs", default-features = false }
+rune-jpeg = { path = "../rune/crates/rune-jpeg", default-features = false }
+rune-webp = { path = "../rune/crates/rune-webp", default-features = false }
+zeroize = "1"
+violet = { path = "../violet-sdk", default-features = false }
+rune-core = { path = "../rune/crates/rune-core", default-features = false }
+rune-runtime = { path = "../rune/crates/rune-runtime", default-features = false, features = ["text-full", "retained-paint"] }
+rune-runtime-paint = { path = "../rune/crates/rune-runtime-paint", default-features = false, features = ["retained-paint"] }
+rune-cpu-boot = { path = "../rune/crates/rune-cpu-boot" }
+rune-text = { path = "../rune/crates/rune-text", default-features = false, features = ["text-full", "embedded-sans"] }
+
+[profile.release]
+codegen-units = 16
+lto = "thin"
+strip = "symbols"
+panic = "abort"
+
+[features]
+encrypted-lab = ["dep:libsignal-protocol", "dep:rand", "dep:futures-executor", "dep:async-trait", "dep:ring", "dep:serde", "dep:bincode"]
+
+[dependencies.libsignal-protocol]
+path = "../libsignal/rust/protocol"
+optional = true
+[dependencies.rand]
+version = "0.9.4"
+optional = true
+[dependencies.futures-executor]
+version = "0.3"
+optional = true
+[dependencies.async-trait]
+version = "0.1"
+optional = true
+[dependencies.ring]
+version = "0.17"
+optional = true
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+optional = true
+[dependencies.bincode]
+version = "1.3.3"
+optional = true

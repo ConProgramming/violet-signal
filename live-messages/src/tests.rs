@@ -1,0 +1,1347 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::*;
+use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use futures_executor::block_on;
+use rand::RngCore;
+use std::cell::RefCell;
+use uuid::Uuid;
+
+struct Fixture {
+    root: PathBuf,
+    seed: AccountSeed,
+    key: RefCell<Option<Zeroizing<[u8; 32]>>>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+impl Fixture {
+    fn new(
+        id: u8,
+        device: u8,
+        shared: Option<IdentityKeyPair>,
+        trust: PublicKey,
+        pni: bool,
+    ) -> Self {
+        let mut rand = rng().unwrap();
+        let pair = shared.unwrap_or_else(|| IdentityKeyPair::generate(&mut rand));
+        let aci = ServiceId::Aci(Aci::from(Uuid::from_bytes([id; 16])));
+        let (pni, pni_keys) = if pni {
+            let pair = IdentityKeyPair::generate(&mut rand);
+            (
+                Some(ServiceId::Pni(Pni::from(Uuid::from_bytes([id + 50; 16])))),
+                Some(seed(&pair, 102, &mut rand)),
+            )
+        } else {
+            (None, None)
+        };
+        let root = std::env::temp_dir().join(format!(
+            "violet-msg-{}-{}-{}",
+            std::process::id(),
+            id,
+            rand.next_u64()
+        ));
+        fs::create_dir(&root).unwrap();
+        Self {
+            root,
+            seed: AccountSeed {
+                aci,
+                pni,
+                device: DeviceId::new(device).unwrap(),
+                aci_keys: seed(&pair, 101, &mut rand),
+                pni_keys,
+                profile: Zeroizing::new([id; 32]),
+                read_receipts: true,
+                trust_roots: vec![trust],
+            },
+            key: RefCell::new(None),
+        }
+    }
+    fn open(&self) -> MessageStore {
+        MessageStore::open_wrapped(
+            &self.root,
+            self.seed.clone(),
+            |key| {
+                *self.key.borrow_mut() = Some(Zeroizing::new(*key));
+                Ok([0x61; KEY_BYTES])
+            },
+            |wrapper| {
+                assert_eq!(*wrapper, [0x61; KEY_BYTES]);
+                Ok(**self.key.borrow().as_ref().unwrap())
+            },
+        )
+        .unwrap()
+    }
+}
+fn seed(pair: &IdentityKeyPair, registration_id: u32, rng: &mut StdRng) -> IdentitySeed {
+    let now = now().unwrap();
+    let signed = KeyPair::generate(rng);
+    let signed_signature = pair
+        .private_key()
+        .calculate_signature(&signed.public_key.serialize(), rng)
+        .unwrap();
+    let pq = kem::KeyPair::generate(kem::KeyType::Kyber1024, rng);
+    let pq_signature = pair
+        .private_key()
+        .calculate_signature(&pq.public_key.serialize(), rng)
+        .unwrap();
+    IdentitySeed {
+        identity: SecretBytes(pair.serialize().to_vec()),
+        signed: SecretBytes(
+            SignedPreKeyRecord::new(310.into(), now, &signed, &signed_signature)
+                .serialize()
+                .unwrap(),
+        ),
+        kyber: SecretBytes(
+            KyberPreKeyRecord::new(410.into(), now, &pq, &pq_signature)
+                .serialize()
+                .unwrap(),
+        ),
+        registration_id,
+    }
+}
+fn bundle(store: &MessageStore, kind: ServiceIdKind, one_time: bool) -> RecipientDevice {
+    let (_, state) = store.load().unwrap();
+    let state = state.local(kind).unwrap();
+    let signed =
+        SignedPreKeyRecord::deserialize(&state.signed.0.values().next().unwrap().0).unwrap();
+    let pq = state
+        .kyber
+        .records
+        .iter()
+        .find(|(id, _)| {
+            if one_time {
+                !state.kyber.last_resort.contains(id)
+            } else {
+                state.kyber.last_resort.contains(id)
+            }
+        })
+        .unwrap()
+        .1;
+    let pq = KyberPreKeyRecord::deserialize(&pq.0).unwrap();
+    let ec = if one_time {
+        let ec = PreKeyRecord::deserialize(&state.ec.0.values().next().unwrap().0).unwrap();
+        Some((ec.id().unwrap(), ec.public_key().unwrap()))
+    } else {
+        None
+    };
+    RecipientDevice {
+        device_id: store.account.device,
+        bundle: Some(
+            PreKeyBundle::new(
+                state.identities.registration_id(),
+                store.account.device,
+                ec,
+                signed.id().unwrap(),
+                signed.public_key().unwrap(),
+                signed.signature().unwrap(),
+                pq.id().unwrap(),
+                pq.public_key().unwrap(),
+                pq.signature().unwrap(),
+                *state.identities.keypair().unwrap().identity_key(),
+            )
+            .unwrap(),
+        ),
+    }
+}
+fn envelope(
+    source: ServiceId,
+    source_device: DeviceId,
+    destination: ServiceId,
+    timestamp: Timestamp,
+    outgoing: &OutgoingDevice,
+    guid: u8,
+) -> Vec<u8> {
+    let kind = if outgoing.ciphertext.message_type() == CiphertextMessageType::PreKey {
+        wire::PREKEY
+    } else {
+        wire::DOUBLE_RATCHET
+    };
+    wire::Envelope {
+        kind: Some(kind),
+        client_timestamp: Some(timestamp.epoch_millis()),
+        source: Some(source.service_id_string()),
+        source_binary: Some(source.service_id_binary()),
+        source_device: Some(source_device.into()),
+        destination_binary: Some(destination.service_id_binary()),
+        server_guid_binary: Some(Uuid::from_bytes([guid; 16]).as_bytes().to_vec()),
+        server_timestamp: Some(timestamp.epoch_millis()),
+        content: Some(outgoing.ciphertext.serialize().to_vec()),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+fn time(offset: u64) -> Timestamp {
+    now().unwrap().add_millis(offset)
+}
+
+#[test]
+fn durable_direct_send_receive_receipt_replay_and_pni() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let alice_fixture = Fixture::new(40, 2, None, trust.public_key, false);
+        let bob_fixture = Fixture::new(41, 3, None, trust.public_key, true);
+        let mut alice = alice_fixture.open();
+        let mut bob = bob_fixture.open();
+        let batch = bob.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        assert_eq!((batch.ec.len(), batch.kyber.len()), (2, 2));
+        let ec_ids: Vec<_> = batch.ec.iter().map(|key| key.id().unwrap()).collect();
+        bob.mark_prekeys_attempted(ServiceIdKind::Aci, PreKeyKind::Ec)
+            .unwrap();
+        drop(bob);
+        let mut bob = bob_fixture.open();
+        let retry = bob.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        assert!(retry.ec.is_empty() && retry.ec_uncertain);
+        assert_eq!(retry.kyber.len(), 2);
+        bob.resolve_prekey_upload(ServiceIdKind::Aci, PreKeyKind::Ec, false)
+            .unwrap();
+        let replacement = bob.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        assert!(
+            replacement
+                .ec
+                .iter()
+                .all(|key| !ec_ids.contains(&key.id().unwrap()))
+        );
+        bob.mark_prekeys_attempted(ServiceIdKind::Aci, PreKeyKind::Ec)
+            .unwrap();
+        bob.mark_prekeys_uploaded(ServiceIdKind::Aci, PreKeyKind::Ec)
+            .unwrap();
+        bob.mark_prekeys_attempted(ServiceIdKind::Aci, PreKeyKind::Kyber)
+            .unwrap();
+        bob.mark_prekeys_uploaded(ServiceIdKind::Aci, PreKeyKind::Kyber)
+            .unwrap();
+        assert_eq!(
+            bob.prekeys_uploaded(ServiceIdKind::Aci).unwrap(),
+            (true, true)
+        );
+        let alice_id = alice.own_aci();
+        let bob_id = bob.own_aci();
+        let stamp = time(100);
+        let q = alice
+            .queue_text(bob_id, "local synthetic greeting", stamp)
+            .unwrap();
+        let job = alice.outbox_item(q).unwrap();
+        let first = alice
+            .prepare_queued(q, &[bundle(&bob, ServiceIdKind::Aci, true)])
+            .await
+            .unwrap();
+        assert_eq!(
+            first[0].ciphertext.message_type(),
+            CiphertextMessageType::PreKey
+        );
+        let saved_wire = first[0].ciphertext.serialize().to_vec();
+        drop(alice);
+        let mut alice = alice_fixture.open();
+        let retry = alice.prepare_queued(q, &[]).await.unwrap();
+        assert_eq!(retry[0].ciphertext.serialize(), saved_wire);
+        alice.mark_uncertain(q).unwrap();
+        assert!(alice.next_queued().unwrap().is_none());
+        alice.retry(q).unwrap();
+        assert_eq!(
+            alice.prepare_queued(q, &[]).await.unwrap()[0]
+                .ciphertext
+                .serialize(),
+            saved_wire
+        );
+        let raw = envelope(
+            alice_id,
+            alice.own_device_id(),
+            bob_id,
+            job.timestamp,
+            &first[0],
+            9,
+        );
+        let before = bob.sequence().unwrap();
+        let mut damaged = wire::Envelope::decode(raw.as_slice()).unwrap();
+        damaged.content.as_mut().unwrap()[20] ^= 1;
+        assert!(
+            bob.receive(&damaged.encode_to_vec(), time(200))
+                .await
+                .is_err()
+        );
+        assert_eq!(bob.sequence().unwrap(), before);
+        assert!(matches!(
+            bob.receive(&raw, time(200)).await.unwrap(),
+            ReceiveOutcome::Message(_)
+        ));
+        assert_eq!(bob.messages().unwrap()[0].body, "local synthetic greeting");
+        let after = bob.sequence().unwrap();
+        assert_eq!(
+            bob.receive(&raw, time(200)).await.unwrap(),
+            ReceiveOutcome::Duplicate
+        );
+        assert_eq!(bob.sequence().unwrap(), after);
+        drop(bob);
+        let mut bob = bob_fixture.open();
+        assert_eq!(
+            bob.receive(&raw, time(200)).await.unwrap(),
+            ReceiveOutcome::Duplicate
+        );
+        let private = fs::read(&bob.paths.active).unwrap();
+        assert!(
+            !private
+                .windows(24)
+                .any(|b| b == b"local synthetic greeting")
+        );
+        assert!(
+            !private
+                .windows(32)
+                .any(|b| b == &**bob_fixture.key.borrow().as_ref().unwrap())
+        );
+        alice.mark_submitted(q).unwrap();
+        assert!(
+            alice
+                .queued()
+                .unwrap()
+                .iter()
+                .any(|job| job.kind == QueueKind::Sync)
+        );
+        let reply = bob
+            .queue_text(alice_id, "local ratchet reply", time(300))
+            .unwrap();
+        let reply_job = bob.outbox_item(reply).unwrap();
+        let reply_wire = bob
+            .prepare_queued(
+                reply,
+                &[RecipientDevice {
+                    device_id: alice.own_device_id(),
+                    bundle: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reply_wire[0].ciphertext.message_type(),
+            CiphertextMessageType::Whisper
+        );
+        let raw_reply = envelope(
+            bob_id,
+            bob.own_device_id(),
+            alice_id,
+            reply_job.timestamp,
+            &reply_wire[0],
+            10,
+        );
+        assert!(matches!(
+            alice.receive(&raw_reply, time(400)).await.unwrap(),
+            ReceiveOutcome::Message(_)
+        ));
+        let receipt = wire::Envelope {
+            kind: Some(wire::SERVER_RECEIPT),
+            client_timestamp: Some(job.timestamp.epoch_millis()),
+            source_binary: Some(bob_id.service_id_binary()),
+            destination_binary: Some(alice_id.service_id_binary()),
+            server_guid_binary: Some(vec![11; 16]),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(
+            alice.receive(&receipt, time(400)).await.unwrap(),
+            ReceiveOutcome::Receipt
+        );
+        assert_eq!(alice.messages().unwrap()[0].state, Delivery::Delivered);
+        let conversation = bob
+            .conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.target == alice_id)
+            .unwrap();
+        bob.mark_read(conversation.id).unwrap();
+        assert_eq!(bob.conversations().unwrap()[0].unread, 0);
+        let read = bob
+            .queued()
+            .unwrap()
+            .into_iter()
+            .find(|q| q.kind == QueueKind::Receipt)
+            .unwrap();
+        let read_wire = bob
+            .prepare_queued(
+                read.id,
+                &[RecipientDevice {
+                    device_id: alice.own_device_id(),
+                    bundle: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            alice
+                .receive(
+                    &envelope(
+                        bob_id,
+                        bob.own_device_id(),
+                        alice_id,
+                        read.timestamp,
+                        &read_wire[0],
+                        12
+                    ),
+                    time(500)
+                )
+                .await
+                .unwrap(),
+            ReceiveOutcome::Receipt
+        );
+        assert_eq!(alice.messages().unwrap()[0].state, Delivery::Read);
+        let pni = bob.account.pni.unwrap();
+        let pq = alice
+            .queue_text(pni, "PNI synthetic delivery", time(600))
+            .unwrap();
+        let pjob = alice.outbox_item(pq).unwrap();
+        let pmessage = alice
+            .prepare_queued(pq, &[bundle(&bob, ServiceIdKind::Pni, false)])
+            .await
+            .unwrap();
+        assert!(matches!(
+            bob.receive(
+                &envelope(
+                    alice_id,
+                    alice.own_device_id(),
+                    pni,
+                    pjob.timestamp,
+                    &pmessage[0],
+                    13
+                ),
+                time(700)
+            )
+            .await
+            .unwrap(),
+            ReceiveOutcome::Message(_)
+        ));
+        assert!(
+            bob.messages()
+                .unwrap()
+                .iter()
+                .any(|m| m.body == "PNI synthetic delivery")
+        );
+        let mut tampered = fs::read(&alice.paths.active).unwrap();
+        *tampered.last_mut().unwrap() ^= 1;
+        fs::write(&alice.paths.active, tampered).unwrap();
+        assert!(alice.messages().is_err());
+    })
+}
+
+#[test]
+fn sealed_sender_and_primary_sync_and_contact_blob() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let remote_fixture = Fixture::new(50, 2, None, trust.public_key, false);
+        let linked_fixture = Fixture::new(51, 2, None, trust.public_key, false);
+        let pair =
+            IdentityKeyPair::try_from(linked_fixture.seed.aci_keys.identity.0.as_slice()).unwrap();
+        let primary_fixture = Fixture::new(51, 1, Some(pair), trust.public_key, false);
+        let mut remote = remote_fixture.open();
+        let mut linked = linked_fixture.open();
+        let mut primary = primary_fixture.open();
+        let remote_id = remote.own_aci();
+        let own_id = linked.own_aci();
+        let q = remote
+            .queue_text(own_id, "sealed synthetic peer", time(100))
+            .unwrap();
+        let item = remote.outbox_item(q).unwrap();
+        let cipher = remote
+            .prepare_queued(q, &[bundle(&linked, ServiceIdKind::Aci, false)])
+            .await
+            .unwrap();
+        let mut random = rng().unwrap();
+        let server = KeyPair::generate(&mut random);
+        let cert = ServerCertificate::new(1234, server.public_key, &trust.private_key, &mut random)
+            .unwrap();
+        let remote_key =
+            IdentityKeyPair::try_from(remote_fixture.seed.aci_keys.identity.0.as_slice()).unwrap();
+        let sender = SenderCertificate::new(
+            remote_id.service_id_string(),
+            None,
+            *remote_key.public_key(),
+            remote.own_device_id(),
+            time(60_000),
+            cert,
+            &server.private_key,
+            &mut random,
+        )
+        .unwrap();
+        let content = UnidentifiedSenderMessageContent::new(
+            cipher[0].ciphertext.message_type(),
+            sender,
+            cipher[0].ciphertext.serialize().to_vec(),
+            ContentHint::Default,
+            None,
+        )
+        .unwrap();
+        let (_, remote_state) = remote.load().unwrap();
+        let sealed = sealed_sender_encrypt_from_usmc(
+            &address(own_id, linked.own_device_id()),
+            &content,
+            &remote_state.aci.identities,
+            &mut random,
+        )
+        .await
+        .unwrap();
+        let raw = wire::Envelope {
+            kind: Some(wire::SEALED_SENDER),
+            client_timestamp: Some(item.timestamp.epoch_millis()),
+            server_timestamp: Some(item.timestamp.epoch_millis()),
+            destination_binary: Some(own_id.service_id_binary()),
+            server_guid_binary: Some(vec![21; 16]),
+            content: Some(sealed),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            linked.receive(&raw, time(500)).await.unwrap(),
+            ReceiveOutcome::Message(_)
+        ));
+        assert!(
+            linked
+                .queued()
+                .unwrap()
+                .iter()
+                .any(|job| job.kind == QueueKind::Receipt)
+        );
+        // Primary's actual identity was pre-pinned when the linked device was created.
+        let sync = primary
+            .queue_text(own_id, "note synced by primary", time(600))
+            .unwrap();
+        let syn = primary.outbox_item(sync).unwrap();
+        assert_eq!(syn.kind, QueueKind::Sync);
+        let bytes = primary
+            .prepare_queued(sync, &[bundle(&linked, ServiceIdKind::Aci, false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            linked
+                .receive(
+                    &envelope(
+                        own_id,
+                        primary.own_device_id(),
+                        own_id,
+                        syn.timestamp,
+                        &bytes[0],
+                        22
+                    ),
+                    time(800)
+                )
+                .await
+                .unwrap(),
+            ReceiveOutcome::Sync
+        );
+        assert!(
+            linked
+                .messages()
+                .unwrap()
+                .iter()
+                .any(|m| m.outgoing && m.body == "note synced by primary")
+        );
+        // Primary sends the same actual Content/SyncMessage.Contacts attachment
+        // pointer layout used by Signal Desktop, with an authenticated CDN fixture.
+        let contact = wire::ContactDetails {
+            aci_binary: Some(remote_id.service_id_binary()),
+            name: Some("Synced contact".into()),
+            number: Some("+12025550101".into()),
+            ..Default::default()
+        };
+        let mut payload = Vec::new();
+        contact.encode_length_delimited(&mut payload).unwrap();
+        let key = [0x32u8; 64];
+        let iv = [0x41u8; 16];
+        let cipher = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key[..32], &iv).unwrap();
+        let mut encrypted = iv.to_vec();
+        encrypted.extend_from_slice(&cipher.encrypt_padded_vec::<Pkcs7>(&payload));
+        let mac = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key[32..]),
+            &encrypted,
+        );
+        encrypted.extend_from_slice(mac.as_ref());
+        let pointer = wire::AttachmentPointer {
+            cdn_number: Some(3),
+            cdn_key: Some("synthetic-blob".into()),
+            key: Some(key.to_vec()),
+            size: Some(payload.len() as u32),
+            digest: Some(hex_sha(&encrypted).to_vec()),
+            ..Default::default()
+        };
+        let (seq, mut state) = primary.load().unwrap();
+        let timestamp = state.timestamp(time(900)).unwrap();
+        let contact_job = state
+            .add_queue(
+                own_id,
+                timestamp,
+                QueueKind::Sync,
+                wire::Content {
+                    sync: Some(wire::SyncMessage {
+                        contacts: Some(wire::SyncContacts {
+                            blob: Some(pointer),
+                            complete: Some(true),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        primary.commit(seq, &state).unwrap();
+        let job = primary.outbox_item(contact_job).unwrap();
+        let bytes = primary
+            .prepare_queued(
+                contact_job,
+                &[RecipientDevice {
+                    device_id: linked.own_device_id(),
+                    bundle: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let outcome = linked
+            .receive(
+                &envelope(
+                    own_id,
+                    primary.own_device_id(),
+                    own_id,
+                    job.timestamp,
+                    &bytes[0],
+                    23,
+                ),
+                time(1000),
+            )
+            .await
+            .unwrap();
+        let id = match outcome {
+            ReceiveOutcome::ContactSync(id) => id,
+            _ => panic!("missing contact job"),
+        };
+        let mut bad = encrypted.clone();
+        bad[17] ^= 1;
+        assert!(linked.apply_contact_blob(id, &bad).is_err());
+        assert_eq!(linked.contact_jobs().unwrap().len(), 1);
+        drop(linked);
+        let mut linked = linked_fixture.open();
+        linked.apply_contact_blob(id, &encrypted).unwrap();
+        assert!(linked.contact_jobs().unwrap().is_empty());
+        assert_eq!(
+            linked
+                .contacts()
+                .unwrap()
+                .iter()
+                .find(|c| c.target == Some(remote_id))
+                .unwrap()
+                .name,
+            "Synced contact"
+        );
+        let cid = linked
+            .ensure_conversation(remote_id, Some("typed number"))
+            .unwrap();
+        assert_eq!(
+            linked
+                .conversations()
+                .unwrap()
+                .iter()
+                .find(|c| c.id == cid)
+                .unwrap()
+                .name,
+            "Synced contact"
+        );
+        assert!(linked.ensure_contact_sync(time(1100)).is_ok());
+        let again = linked.ensure_contact_sync(time(1200)).unwrap();
+        assert_eq!(linked.outbox_item(again).unwrap().kind, QueueKind::Sync);
+    })
+}
+
+#[test]
+fn durable_device_repair_and_quarantine_tombstone() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let a = Fixture::new(60, 2, None, trust.public_key, false);
+        let b = Fixture::new(61, 3, None, trust.public_key, false);
+        let shared = IdentityKeyPair::try_from(b.seed.aci_keys.identity.0.as_slice()).unwrap();
+        let b2 = Fixture::new(61, 4, Some(shared), trust.public_key, false);
+        let mut alice = a.open();
+        let mut bob = b.open();
+        let other = b2.open();
+        let aid = alice.own_aci();
+        let bid = bob.own_aci();
+        let job = alice
+            .queue_text(bid, "retained device bytes", time(10))
+            .unwrap();
+        let first = alice
+            .prepare_queued(job, &[bundle(&bob, ServiceIdKind::Aci, false)])
+            .await
+            .unwrap();
+        let retained = first[0].ciphertext.serialize().to_vec();
+        alice.mark_attempted(job).unwrap();
+        alice
+            .reconcile_device_mismatch(job, &[other.own_device_id()], &[], &[])
+            .unwrap();
+        drop(alice);
+        let mut alice = a.open();
+        assert_eq!(
+            alice.required_devices(job).unwrap(),
+            vec![other.own_device_id()]
+        );
+        let bob_device = bob.own_device_id();
+        let retained_device = || RecipientDevice {
+            device_id: bob_device,
+            bundle: None,
+        };
+        assert!(
+            alice
+                .prepare_queued(job, &[retained_device()])
+                .await
+                .is_err()
+        );
+        assert!(
+            alice
+                .prepare_queued(
+                    job,
+                    &[
+                        retained_device(),
+                        RecipientDevice {
+                            device_id: other.own_device_id(),
+                            bundle: None
+                        }
+                    ]
+                )
+                .await
+                .is_err()
+        );
+        let repaired = alice
+            .prepare_queued(
+                job,
+                &[retained_device(), bundle(&other, ServiceIdKind::Aci, false)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired.len(), 2);
+        assert_eq!(repaired[0].ciphertext.serialize(), retained);
+        assert!(alice.required_devices(job).unwrap().is_empty());
+        let item = alice.outbox_item(job).unwrap();
+        let raw = envelope(
+            aid,
+            alice.own_device_id(),
+            bid,
+            item.timestamp,
+            &repaired[0],
+            31,
+        );
+        assert!(matches!(
+            bob.receive(&raw, time(20)).await.unwrap(),
+            ReceiveOutcome::Message(_)
+        ));
+        alice.mark_attempted(job).unwrap(); // no software success result yet
+        let receipt = wire::Envelope {
+            kind: Some(wire::SERVER_RECEIPT),
+            client_timestamp: Some(item.timestamp.epoch_millis()),
+            source_binary: Some(bid.service_id_binary()),
+            destination_binary: Some(aid.service_id_binary()),
+            server_guid_binary: Some(vec![32; 16]),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        alice.receive(&receipt, time(25)).await.unwrap();
+        assert_eq!(alice.outbox_item(job).unwrap().state, Delivery::Submitted);
+        assert!(
+            alice
+                .queued()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.kind == QueueKind::Sync)
+        );
+        // A deletion arriving before its text is still a durable tombstone. Both
+        // the initial-chain ciphertexts are real libsignal messages.
+        let text = alice
+            .queue_text(bid, "deleted before arrival", time(30))
+            .unwrap();
+        let text_job = alice.outbox_item(text).unwrap();
+        let text_wire = alice
+            .prepare_queued(text, &[retained_device()])
+            .await
+            .unwrap();
+        let (seq, mut state) = alice.load().unwrap();
+        let stamp = state.timestamp(time(40)).unwrap();
+        let delete = state
+            .add_queue(
+                bid,
+                stamp,
+                QueueKind::Text,
+                wire::Content {
+                    data: Some(wire::DataMessage {
+                        timestamp: Some(stamp),
+                        delete: Some(
+                            wire::RemoteDelete {
+                                target_timestamp: Some(text_job.timestamp.epoch_millis()),
+                            }
+                            .encode_to_vec(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        alice.commit(seq, &state).unwrap();
+        let del_job = alice.outbox_item(delete).unwrap();
+        let del_wire = alice
+            .prepare_queued(delete, &[retained_device()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.receive(
+                &envelope(
+                    aid,
+                    alice.own_device_id(),
+                    bid,
+                    del_job.timestamp,
+                    &del_wire[0],
+                    33
+                ),
+                time(50)
+            )
+            .await
+            .unwrap(),
+            ReceiveOutcome::Sync
+        );
+        let text_env = envelope(
+            aid,
+            alice.own_device_id(),
+            bid,
+            text_job.timestamp,
+            &text_wire[0],
+            34,
+        );
+        let stored = bob.receive(&text_env, time(60)).await.unwrap();
+        let id = match stored {
+            ReceiveOutcome::Message(id) => id,
+            _ => panic!("message expected"),
+        };
+        assert!(
+            bob.messages()
+                .unwrap()
+                .iter()
+                .any(|r| r.id == id && r.deleted && r.body == "Message deleted")
+        );
+        assert!(!bob.load().unwrap().1.raw_content.contains_key(&id));
+        // Authenticated transport delivery with a tampered ciphertext: rejection
+        // mutates no protocol data. Explicit quarantine is durable across reopen;
+        // ACK may now proceed without discarding the raw bytes.
+        let mut invalid = wire::Envelope::decode(text_env.as_slice()).unwrap();
+        invalid.server_guid_binary = Some(vec![35; 16]);
+        invalid.content.as_mut().unwrap()[20] ^= 0x80;
+        let invalid = invalid.encode_to_vec();
+        let before = bob.sequence().unwrap();
+        assert!(bob.receive(&invalid, time(70)).await.is_err());
+        assert_eq!(bob.sequence().unwrap(), before);
+        assert_eq!(
+            bob.quarantine_received(&invalid, time(70)).unwrap(),
+            ReceiveOutcome::StoredUnsupported
+        );
+        let qid = bob.quarantined_ids().unwrap()[0];
+        drop(bob);
+        let mut bob = b.open();
+        assert_eq!(
+            bob.receive(&invalid, time(70)).await.unwrap(),
+            ReceiveOutcome::Duplicate
+        );
+        assert!(bob.retry_quarantined(qid).await.is_err());
+        assert_eq!(bob.quarantined_ids().unwrap(), vec![qid]);
+    })
+}
+
+#[test]
+fn official_inline_utf8_limit_urgent_contact_refresh_and_full_envelope_quarantine() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let fixture = Fixture::new(64, 2, None, trust.public_key, false);
+        let same_identity =
+            IdentityKeyPair::try_from(fixture.seed.aci_keys.identity.0.as_slice()).unwrap();
+        let primary_fixture = Fixture::new(64, 1, Some(same_identity), trust.public_key, false);
+        let primary = primary_fixture.open();
+        let remote = Fixture::new(65, 3, None, trust.public_key, false);
+        let mut linked = fixture.open();
+        let exact = "é".repeat(1024);
+        let large = "é".repeat(1025);
+        assert_eq!(exact.len(), MAX_INLINE_TEXT_BYTES);
+        assert_eq!(large.len(), MAX_INLINE_TEXT_BYTES + 2);
+        let before = linked.sequence().unwrap();
+        assert_eq!(
+            linked.queue_text(remote.seed.aci, &large, time(10)),
+            Err(Error::Invalid)
+        );
+        assert_eq!(linked.sequence().unwrap(), before);
+        let text = linked
+            .queue_text(remote.seed.aci, &exact, time(11))
+            .unwrap();
+        assert!(linked.outbox_item(text).unwrap().urgent);
+        let note = linked
+            .queue_text(linked.own_aci(), "self note", time(12))
+            .unwrap();
+        assert!(!linked.outbox_item(note).unwrap().urgent);
+        let request = linked.ensure_contact_sync(time(20)).unwrap();
+        assert!(linked.outbox_item(request).unwrap().urgent);
+        assert_eq!(
+            linked.queue_contact_request(time(21)).unwrap(),
+            request,
+            "pending refresh is coalesced"
+        );
+        linked
+            .prepare_queued(request, &[bundle(&primary, ServiceIdKind::Aci, false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            linked.queue_contact_request(time(22)).unwrap(),
+            request,
+            "prepared refresh is coalesced"
+        );
+        linked.mark_attempted(request).unwrap();
+        drop(linked);
+        let mut linked = fixture.open();
+        assert_eq!(
+            linked.ensure_contact_sync(time(23)).unwrap(),
+            request,
+            "reconnect never recreates an uncertain request"
+        );
+        assert_eq!(
+            linked.outbox_item(request).unwrap().state,
+            Delivery::Uncertain
+        );
+        let replacement = linked.queue_contact_request(time(24)).unwrap();
+        assert_ne!(replacement, request);
+        assert!(linked.outbox_item(replacement).unwrap().urgent);
+        assert!(
+            linked.outbox_item(replacement).unwrap().timestamp
+                > linked.outbox_item(request).unwrap().timestamp
+        );
+        assert_eq!(
+            linked.outbox_item(request).unwrap().state,
+            Delivery::Uncertain
+        );
+        assert_eq!(linked.ensure_contact_sync(time(25)).unwrap(), replacement);
+        linked
+            .prepare_queued(
+                replacement,
+                &[RecipientDevice {
+                    device_id: primary.own_device_id(),
+                    bundle: None,
+                }],
+            )
+            .await
+            .unwrap();
+        linked.mark_attempted(replacement).unwrap();
+        linked.mark_submitted(replacement).unwrap();
+        assert_ne!(
+            linked.queue_contact_request(time(26)).unwrap(),
+            replacement,
+            "explicit refresh can request fresh contact data after completion"
+        );
+        // A transport-accepted envelope above the old 512KiB store limit is
+        // retained unmodified for later processing, permitting its durable ACK.
+        let large_envelope = vec![0xff; 700 * 1024];
+        assert!(linked.receive(&large_envelope, time(30)).await.is_err());
+        assert_eq!(
+            linked
+                .quarantine_received(&large_envelope, time(30))
+                .unwrap(),
+            ReceiveOutcome::StoredUnsupported
+        );
+        let quarantined = linked.quarantined_ids().unwrap()[0];
+        drop(linked);
+        let mut linked = fixture.open();
+        assert_eq!(linked.quarantined_ids().unwrap(), vec![quarantined]);
+        assert_eq!(
+            linked
+                .quarantine_received(&large_envelope, time(30))
+                .unwrap(),
+            ReceiveOutcome::Duplicate
+        );
+    });
+}
+
+#[test]
+fn recovered_quarantined_contact_sync_creates_durable_attachment_job() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let fixture = Fixture::new(66, 2, None, trust.public_key, false);
+        let same_identity =
+            IdentityKeyPair::try_from(fixture.seed.aci_keys.identity.0.as_slice()).unwrap();
+        let primary_fixture = Fixture::new(66, 1, Some(same_identity), trust.public_key, false);
+        let mut primary = primary_fixture.open();
+        let mut linked = fixture.open();
+        linked.prepare_prekeys(ServiceIdKind::Aci, 1).unwrap();
+        let recipient = bundle(&linked, ServiceIdKind::Aci, true);
+        let ec_id: u32 = recipient
+            .bundle
+            .as_ref()
+            .unwrap()
+            .pre_key_id()
+            .unwrap()
+            .unwrap()
+            .into();
+        let pq_id: u32 = recipient
+            .bundle
+            .as_ref()
+            .unwrap()
+            .kyber_pre_key_id()
+            .unwrap()
+            .into();
+        // Simulate unavailable local prekey material using only synthetic
+        // keys. The later restore represents a recovered durable key record.
+        let (seq, mut state) = linked.load().unwrap();
+        let ec = state.aci.ec.0.remove(&ec_id).unwrap();
+        let pq = state.aci.kyber.records.remove(&pq_id).unwrap();
+        linked.commit(seq, &state).unwrap();
+        let pointer = wire::AttachmentPointer {
+            cdn_number: Some(3),
+            cdn_key: Some("synthetic-recovered-contact".into()),
+            key: Some(vec![3; 64]),
+            size: Some(32),
+            digest: Some(vec![4; 32]),
+            ..Default::default()
+        };
+        let (seq, mut state) = primary.load().unwrap();
+        let timestamp = state.timestamp(time(40)).unwrap();
+        let job = state
+            .add_queue(
+                primary.own_aci(),
+                timestamp,
+                QueueKind::Sync,
+                wire::Content {
+                    sync: Some(wire::SyncMessage {
+                        contacts: Some(wire::SyncContacts {
+                            blob: Some(pointer),
+                            complete: Some(true),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        primary.commit(seq, &state).unwrap();
+        let item = primary.outbox_item(job).unwrap();
+        assert!(
+            !item.urgent,
+            "contact response is ordinary sync, distinct from the request"
+        );
+        let message = primary.prepare_queued(job, &[recipient]).await.unwrap();
+        let raw = envelope(
+            primary.own_aci(),
+            primary.own_device_id(),
+            linked.own_aci(),
+            item.timestamp,
+            &message[0],
+            0x51,
+        );
+        assert!(linked.receive(&raw, time(50)).await.is_err());
+        assert_eq!(
+            linked.quarantine_received(&raw, time(50)).unwrap(),
+            ReceiveOutcome::StoredUnsupported
+        );
+        let quarantine = linked.quarantined_ids().unwrap()[0];
+        assert!(linked.contact_jobs().unwrap().is_empty());
+        let (seq, mut state) = linked.load().unwrap();
+        state.aci.ec.0.insert(ec_id, ec);
+        state.aci.kyber.records.insert(pq_id, pq);
+        linked.commit(seq, &state).unwrap();
+        drop(linked);
+        let mut linked = fixture.open();
+        let outcome = linked.retry_quarantined(quarantine).await.unwrap();
+        let ReceiveOutcome::ContactSync(job) = outcome else {
+            panic!("recovered contact sync must create an attachment job")
+        };
+        assert!(linked.quarantined_ids().unwrap().is_empty());
+        assert_eq!(linked.contact_jobs().unwrap()[0].id, job);
+        drop(linked);
+        assert_eq!(fixture.open().contact_jobs().unwrap()[0].id, job);
+    });
+}
+
+/// The peer uses the actual Signal transport pointer encryption and v4
+/// libsignal ciphertext. No credentials, account, or live CDN is involved.
+#[test]
+fn authenticated_direct_media_and_full_text_survive_restart_and_deletion() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let alice_fixture = Fixture::new(69, 2, None, trust.public_key, false);
+        let bob_fixture = Fixture::new(70, 3, None, trust.public_key, false);
+        let mut alice = alice_fixture.open();
+        let mut bob = bob_fixture.open();
+        let aid = alice.own_aci();
+        let bid = bob.own_aci();
+        let image = b"synthetic protected attachment bytes";
+        let full_text = "Synthetic original long message. ".repeat(160);
+
+        fn encrypted_attachment(
+            payload: &[u8],
+            mime: &str,
+            cdn_key: &str,
+        ) -> (wire::AttachmentPointer, Vec<u8>) {
+            let mut random = rng().unwrap();
+            let mut key = [0u8; 64];
+            let mut iv = [0u8; 16];
+            random.fill_bytes(&mut key);
+            random.fill_bytes(&mut iv);
+            let cipher = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key[..32], &iv).unwrap();
+            let mut encrypted = iv.to_vec();
+            let mut padded = payload.to_vec();
+            padded.extend_from_slice(&[0u8; 47]); // Signal extra cleartext-size privacy padding.
+            encrypted.extend_from_slice(&cipher.encrypt_padded_vec::<Pkcs7>(&padded));
+            let mac = ring::hmac::sign(
+                &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key[32..]),
+                &encrypted,
+            );
+            encrypted.extend_from_slice(mac.as_ref());
+            (
+                wire::AttachmentPointer {
+                    cdn_number: Some(3),
+                    cdn_key: Some(cdn_key.to_owned()),
+                    content_type: Some(mime.to_owned()),
+                    file_name: Some("fixture.bin".into()),
+                    key: Some(key.to_vec()),
+                    size: Some(payload.len() as u32),
+                    digest: Some(hex_sha(&encrypted).to_vec()),
+                    ..Default::default()
+                },
+                encrypted,
+            )
+        }
+
+        let (image_pointer, image_blob) =
+            encrypted_attachment(image, "image/png", "synthetic-image");
+        let (text_pointer, text_blob) = encrypted_attachment(
+            full_text.as_bytes(),
+            "text/x-signal-plain",
+            "synthetic-long-text",
+        );
+        let (seq, mut state) = alice.load().unwrap();
+        let stamp = state.timestamp(time(100)).unwrap();
+        let q = state
+            .add_queue(
+                bid,
+                stamp,
+                QueueKind::Text,
+                wire::Content {
+                    data: Some(wire::DataMessage {
+                        timestamp: Some(stamp),
+                        attachments: vec![
+                            image_pointer.encode_to_vec(),
+                            text_pointer.encode_to_vec(),
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        alice.commit(seq, &state).unwrap();
+        let job = alice.outbox_item(q).unwrap();
+        let encrypted = alice
+            .prepare_queued(q, &[bundle(&bob, ServiceIdKind::Aci, false)])
+            .await
+            .unwrap();
+        let incoming = envelope(
+            aid,
+            alice.own_device_id(),
+            bid,
+            job.timestamp,
+            &encrypted[0],
+            91,
+        );
+        let ReceiveOutcome::Message(mid) = bob.receive(&incoming, time(200)).await.unwrap() else {
+            panic!("attachment-only message missing");
+        };
+        assert_eq!(
+            bob.receive(&incoming, time(210)).await.unwrap(),
+            ReceiveOutcome::Duplicate
+        );
+        let images = bob.attachment_views().unwrap();
+        assert_eq!(images.len(), 2);
+        let iid = AttachmentId {
+            message: mid,
+            index: 0,
+        };
+        let tid = AttachmentId {
+            message: mid,
+            index: 1,
+        };
+        assert_eq!(images[0].id, iid);
+        assert_eq!(images[0].state, AttachmentState::Remote);
+        assert_eq!(images[1].kind, AttachmentKind::LongText);
+        assert_eq!(images[1].state, AttachmentState::Queued);
+        assert_eq!(
+            bob.pending_attachment_jobs()
+                .unwrap()
+                .iter()
+                .map(|j| j.id)
+                .collect::<Vec<_>>(),
+            vec![tid]
+        );
+        assert!(bob.conversations().unwrap()[0].messages[0].text.is_empty());
+        bob.request_attachment(iid).unwrap();
+        assert_eq!(bob.pending_attachment_jobs().unwrap()[0].id, iid);
+        bob.mark_attachment_failed(iid).unwrap();
+        assert_eq!(
+            bob.attachment_views().unwrap()[0].state,
+            AttachmentState::Failed
+        );
+        bob.request_attachment(iid).unwrap();
+        let mut tampered = image_blob.clone();
+        tampered[19] ^= 1;
+        assert!(matches!(
+            bob.apply_attachment_blob(iid, &tampered),
+            Err(Error::Decryption)
+        ));
+        assert!(bob.read_attachment(iid).is_err());
+        assert!(bob.apply_attachment_blob(iid, &text_blob).is_err());
+        bob.apply_attachment_blob(iid, &image_blob).unwrap();
+        bob.apply_attachment_blob(tid, &text_blob).unwrap();
+        assert!(bob.pending_attachment_jobs().unwrap().is_empty());
+        assert_eq!(bob.read_attachment(iid).unwrap().bytes.as_slice(), image);
+        assert_eq!(
+            bob.read_attachment(tid).unwrap().bytes.as_slice(),
+            full_text.as_bytes()
+        );
+        let image_path = bob_fixture.root.join(format!("signal.media.{mid}.0"));
+        let text_path = bob_fixture.root.join(format!("signal.media.{mid}.1"));
+        assert!(
+            !fs::read(&image_path)
+                .unwrap()
+                .windows(image.len())
+                .any(|w| w == image)
+        );
+        assert!(
+            !fs::read(&text_path)
+                .unwrap()
+                .windows(32)
+                .any(|w| w == &full_text.as_bytes()[..32])
+        );
+        drop(bob);
+        let mut bob = bob_fixture.open();
+        assert!(
+            bob.attachment_views()
+                .unwrap()
+                .iter()
+                .all(|v| v.state == AttachmentState::Downloaded)
+        );
+        assert_eq!(
+            bob.read_attachment(tid).unwrap().bytes.as_slice(),
+            full_text.as_bytes()
+        );
+        assert!(
+            bob.read_attachment(AttachmentId {
+                message: mid,
+                index: 9
+            })
+            .is_err()
+        );
+        // An authenticated group message is retained separately; it never
+        // impersonates a direct conversation or enters the attachment queue.
+        let (seq, mut state) = alice.load().unwrap();
+        let group_stamp = state.timestamp(time(300)).unwrap();
+        let group = state
+            .add_queue(
+                bid,
+                group_stamp,
+                QueueKind::Text,
+                wire::Content {
+                    data: Some(wire::DataMessage {
+                        timestamp: Some(group_stamp),
+                        body: Some("synthetic unsupported group".into()),
+                        group: Some(vec![0x0a, 1, 0x20]),
+                        attachments: vec![image_pointer.encode_to_vec()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        alice.commit(seq, &state).unwrap();
+        let wire = alice
+            .prepare_queued(
+                group,
+                &[RecipientDevice {
+                    device_id: bob.own_device_id(),
+                    bundle: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.receive(
+                &envelope(
+                    aid,
+                    alice.own_device_id(),
+                    bid,
+                    Timestamp::from_epoch_millis(group_stamp),
+                    &wire[0],
+                    92
+                ),
+                time(310)
+            )
+            .await
+            .unwrap(),
+            ReceiveOutcome::StoredUnsupported
+        );
+        let (conversations, _, _, attachments, group_count) =
+            bob.ui_snapshot_with_attachments().unwrap();
+        assert_eq!(conversations[0].messages.len(), 1);
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(group_count, 1);
+
+        let (seq, mut state) = alice.load().unwrap();
+        let delete_stamp = state.timestamp(time(400)).unwrap();
+        let delete = state
+            .add_queue(
+                bid,
+                delete_stamp,
+                QueueKind::Text,
+                wire::Content {
+                    data: Some(wire::DataMessage {
+                        timestamp: Some(delete_stamp),
+                        delete: Some(
+                            wire::RemoteDelete {
+                                target_timestamp: Some(stamp),
+                            }
+                            .encode_to_vec(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        alice.commit(seq, &state).unwrap();
+        let ciphertext = alice
+            .prepare_queued(
+                delete,
+                &[RecipientDevice {
+                    device_id: bob.own_device_id(),
+                    bundle: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.receive(
+                &envelope(
+                    aid,
+                    alice.own_device_id(),
+                    bid,
+                    Timestamp::from_epoch_millis(delete_stamp),
+                    &ciphertext[0],
+                    93
+                ),
+                time(410)
+            )
+            .await
+            .unwrap(),
+            ReceiveOutcome::Sync
+        );
+        assert!(bob.attachment_views().unwrap().is_empty());
+        assert!(bob.read_attachment(iid).is_err());
+        assert!(!image_path.exists() && !text_path.exists());
+    });
+}

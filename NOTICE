@@ -1,0 +1,1 @@
+Signal for Violet is an independent experimental linked-device client. Signal and the Signal logo are marks of Signal Technology Foundation. This client incorporates libsignal (AGPL-3.0-only), Rune (MIT), and components inspired by OpenCode (MIT), with upstream notices provided in release bundles. It depends on VioletOS app SDK and a local owner-authorized credential vault.

@@ -1,0 +1,24 @@
+{
+  "libsignal": {
+    "url": "https://github.com/signalapp/libsignal.git",
+    "commit": "8e12b1526f34313ca1d5a59dcea355e47caecde8",
+    "directory": "libsignal"
+  },
+  "rune": {
+    "url": "https://github.com/anomalyco/rune.git",
+    "commit": "aeb97cbef6b9739039a4cf810d470e254b9c757e",
+    "directory": "rune"
+  },
+  "violet-sdk": {
+    "url": "https://github.com/Immortal-Protocols/VioletOS.git",
+    "base": "6b9dc147ae1dbc38a981b948cf8d5d7c9706ea23",
+    "semantic_sdk_commit": "8c3f69a4a9dd8fa37f29a70f0c932d1fa64d5ffa",
+    "credential_vault_commit": "3aa74ee38649fad51b110fe06511ebd0b5ed8f26",
+    "semantic_sdk_pr": 315,
+    "credential_vault_pr": 316,
+    "directory": "violet-sdk"
+  },
+  "rust": "1.99.1",
+  "zig": "0.15.2",
+  "target": "aarch64-unknown-linux-musl"
+}
