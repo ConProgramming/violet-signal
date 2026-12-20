@@ -1154,7 +1154,7 @@ impl MessageStore {
                             .get(&row.sender)
                             .and_then(|contact| contact.name.as_deref())
                             .unwrap_or(row.sender.as_str());
-                        view.text = format!("{name}: {}", view.text);
+                        view.sender_label = Some(name.to_owned());
                     }
                     view
                 })

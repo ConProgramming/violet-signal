@@ -290,6 +290,7 @@ mod tests {
             self.data.conversations.push(Conversation {
                 id,
                 name: "Private contact".into(),
+                group: false,
                 messages: Vec::new(),
                 unread: 2,
                 can_send: true,

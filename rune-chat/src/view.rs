@@ -7,20 +7,23 @@ use crate::{
 use rune_core::{color::Color, tok::TextStyle};
 use rune_runtime::{Cx, El, ScrollSpec, Tx, col, el, row, text};
 use std::collections::HashMap;
+use violet::faceplate::studio as st;
 use zeroize::Zeroize;
 
 pub const W: u32 = 720;
 pub const H: u32 = 1600;
-pub const BG: u32 = 0xFFFFFF;
-const INK: u32 = 0x0D0D0D;
-const SOFT: u32 = 0x626262;
-const LINE: u32 = 0xE6E6E8;
-const TILE: u32 = 0xF0F0F0;
-const BLUE: u32 = 0x293E9F;
-const BLUE_LIGHT: u32 = 0xEEF0FC;
-const WHITE: u32 = 0xFFFFFF;
-const RED: u32 = 0xA12D2D;
-const TOP: f32 = 224.0;
+// Rune uses device pixels and opaque RGB. Keep Studio's existing page,
+// surface, ink and key roles, including its neutral disabled states.
+pub const BG: u32 = st::GROUND & 0xFFFFFF;
+const INK: u32 = st::INK & 0xFFFFFF;
+const SOFT: u32 = st::TILE_INK & 0xFFFFFF;
+const LINE: u32 = st::FIELD & 0xFFFFFF;
+const TILE: u32 = st::TILE & 0xFFFFFF;
+const KEY: u32 = st::KEY & 0xFFFFFF;
+const CHOSEN: u32 = st::CHOSEN & 0xFFFFFF;
+const WHITE: u32 = st::ON_KEY & 0xFFFFFF;
+const RED: u32 = st::PROBLEM & 0xFFFFFF;
+const TOP: f32 = 184.0;
 const KEYS_H: f32 = 432.0;
 const HOME_H: f32 = 30.0;
 
@@ -224,6 +227,7 @@ impl ChatState {
             conversation.name.zeroize();
             for message in &mut conversation.messages {
                 message.text.zeroize();
+                message.sender.zeroize();
                 message.timestamp.zeroize();
             }
         }
@@ -455,11 +459,13 @@ impl ChatState {
                 self.intents.push(Intent::Refresh)
             }
             Tap::Edit => {
-                self.keyboard = true;
-                self.shift = false;
-                self.symbols = false;
-                if self.follow.following() {
-                    tx.scroll_to_bottom_instant("signal.timeline");
+                if !self.keyboard {
+                    self.keyboard = true;
+                    self.shift = false;
+                    self.symbols = false;
+                    if self.follow.following() {
+                        tx.scroll_to_bottom_instant("signal.timeline");
+                    }
                 }
             }
             Tap::HideKeys => {
@@ -541,14 +547,6 @@ fn label(s: &str, size: f32, weight: f32, color: u32) -> El {
         .font(TextStyle::new(size, weight))
         .color(Color::srgb(color))
 }
-fn cut(s: &str, max: usize) -> String {
-    let mut chars = s.chars();
-    let mut output: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        output.push('…');
-    }
-    output
-}
 fn control(
     id: &str,
     visible: &str,
@@ -559,7 +557,7 @@ fn control(
     enabled: bool,
     tap: Tap,
 ) -> El {
-    let bg = if primary && enabled { BLUE } else { TILE };
+    let bg = if primary && enabled { KEY } else { TILE };
     let ink = if primary && enabled {
         WHITE
     } else if enabled {
@@ -574,10 +572,10 @@ fn control(
         .focusable(true)
         .size(w, h)
         .center()
-        .radius(24.0)
+        .radius((h / 2.0).min(st::KEY_RADIUS * 2.0))
         .fill(Color::srgb(bg))
         .disabled(!enabled)
-        .child(label(visible, 29.0, 600.0, ink));
+        .child(label(visible, 28.0, 500.0, ink));
     if enabled {
         b = b.on_press(move |s: &mut ChatState, tx: &mut Tx| s.press(tap, tx));
     }
@@ -589,14 +587,17 @@ fn initials(s: &str) -> String {
         .take(2)
         .collect::<String>()
         .to_uppercase()
+        .chars()
+        .take(2)
+        .collect()
 }
 fn avatar(name: &str, size: f32) -> El {
     col()
         .size(size, size)
         .radius(size / 2.0)
-        .fill(Color::srgb(BLUE_LIGHT))
+        .fill(Color::srgb(CHOSEN))
         .center()
-        .child(label(&initials(name), size * 0.38, 650.0, BLUE))
+        .child(label(&initials(name), size * 0.36, 550.0, INK))
 }
 fn header(s: &ChatState) -> El {
     let (title, subtitle, back, right) = match s.page {
@@ -608,8 +609,8 @@ fn header(s: &ChatState) -> El {
                 "signal.control.new",
                 "New",
                 "New conversation",
-                118.0,
-                74.0,
+                108.0,
+                76.0,
                 true,
                 s.can_create(),
                 Tap::New,
@@ -617,38 +618,43 @@ fn header(s: &ChatState) -> El {
         ),
         Page::New => (
             "New message".to_owned(),
-            s.snapshot.source.clone(),
+            String::new(),
             Tap::Cancel,
             control(
                 "signal.control.cancel",
                 "Cancel",
                 "Cancel new conversation",
-                132.0,
-                74.0,
+                128.0,
+                76.0,
                 false,
                 true,
                 Tap::Cancel,
             ),
         ),
         Page::Thread(_) => (
-            s.thread()
-                .map_or("Conversation".into(), |t| cut(&t.name, 20)),
-            s.snapshot.source.clone(),
+            s.thread().map_or("Conversation".into(), |t| t.name.clone()),
+            if s.thread().is_some_and(|t| t.group) {
+                "Group".into()
+            } else {
+                String::new()
+            },
             Tap::Back,
             control(
                 "signal.control.new",
                 "New",
                 "New conversation",
-                118.0,
-                74.0,
+                108.0,
+                76.0,
                 false,
                 s.can_create(),
                 Tap::New,
             ),
         ),
     };
-    let subtitle = if s.backend.status == BackendStatus::Ready {
+    let subtitle = if s.page == Page::Inbox || s.backend.status == BackendStatus::Ready {
         subtitle
+    } else if s.thread().is_some_and(|t| t.group) {
+        format!("Group · {}", s.backend.status.label())
     } else {
         s.backend.status.label().into()
     };
@@ -657,36 +663,40 @@ fn header(s: &ChatState) -> El {
     } else {
         "Back"
     };
-    let mut content = row().w_full().h(104.0).gap(18.0).center_y().child(control(
+    let mut content = row().w_full().h(80.0).gap(14.0).center_y().child(control(
         "signal.control.back",
         "‹",
         go_back,
-        82.0,
-        78.0,
+        80.0,
+        76.0,
         false,
         true,
         back,
     ));
     if matches!(s.page, Page::Thread(_)) {
-        content = content.child(avatar(&title, 80.0));
+        content = content.child(avatar(&title, 64.0));
     }
-    content = content
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(label(&title, 44.0, 650.0, INK))
-                .child(label(&subtitle, 25.0, 450.0, SOFT)),
-        )
-        .child(right);
+    let mut heading = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        label(&title, 35.0, 550.0, INK)
+            .key("internal-thread-title")
+            .w_full()
+            .max_lines(1),
+    );
+    if !subtitle.is_empty() {
+        heading = heading.child(label(&subtitle, 24.0, 400.0, SOFT).w_full().max_lines(1));
+    }
+    content = content.child(heading).child(right);
     col()
         .absolute(0.0, 72.0)
         .w_full()
-        .h(152.0)
+        .h(TOP - 72.0)
         .fill(Color::srgb(BG))
-        .padding(26.0)
-        .gap(14.0)
+        .padding(0.0)
+        .pl(24.0)
+        .pr(24.0)
+        .pt(14.0)
+        .pb(6.0)
+        .gap(10.0)
         .child(content)
         .child(el().w_full().h(2.0).fill(Color::srgb(LINE)))
 }
@@ -699,22 +709,38 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
         m.timestamp.clone()
     };
     let bubble_w = if attachments.is_empty() {
-        (m.text.chars().count() as f32 * 17.4 + 55.0)
-            .max(status.chars().count() as f32 * 12.3 + 55.0)
-            .clamp(190.0, 550.0)
+        let longest = m
+            .text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        let sender_width = m
+            .sender
+            .as_ref()
+            .map_or(0.0, |name| name.chars().count() as f32 * 13.0 + 42.0);
+        (longest as f32 * 16.5 + 42.0)
+            .max(status.chars().count() as f32 * 12.0 + 42.0)
+            .max(sender_width)
+            .clamp(142.0, 550.0)
     } else {
         550.0
     };
-    let (bg, ink) = if m.mine { (BLUE, WHITE) } else { (TILE, INK) };
+    let (bg, ink) = if m.mine { (KEY, WHITE) } else { (TILE, INK) };
     let mut content = col()
         .w(bubble_w)
-        .radius(28.0)
+        .radius(30.0)
         .fill(Color::srgb(bg))
-        .padding(22.0)
-        .gap(8.0);
+        .padding(20.0)
+        .gap(6.0);
+    if !m.mine && !same_sender {
+        if let Some(sender) = &m.sender {
+            content = content.child(label(sender, 24.0, 550.0, SOFT).w_full().max_lines(1));
+        }
+    }
     if !m.text.is_empty() {
         content = content.child(
-            label(&m.text, 33.0, 430.0, ink)
+            label(&m.text, 30.0, 400.0, ink)
                 .w_full()
                 .wrap()
                 .wrap_anywhere(),
@@ -747,7 +773,7 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
                 enabled,
             ),
             AttachmentState::OutboundQueued => (
-                "Cancel queued upload",
+                "Cancel upload",
                 "Cancel queued upload",
                 Tap::DiscardUpload(attachment.message, attachment.index),
                 enabled,
@@ -759,7 +785,7 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
                 false,
             ),
             AttachmentState::UploadFailed => (
-                "Discard failed upload",
+                "Discard upload",
                 "Discard failed upload",
                 Tap::DiscardUpload(attachment.message, attachment.index),
                 enabled,
@@ -778,9 +804,10 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
             .padding(18.0)
             .gap(8.0)
             .child(
-                label(&cut(&attachment.name, 32), 27.0, 600.0, INK)
+                label(&attachment.name, 27.0, 500.0, INK)
                     .w_full()
-                    .wrap(),
+                    .max_lines(2)
+                    .elide_middle(),
             )
             .child(label(&attachment.detail, 23.0, 430.0, SOFT).w_full().wrap())
             .child(control(
@@ -792,7 +819,13 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
                 accessible,
                 bubble_w - 80.0,
                 68.0,
-                active,
+                active
+                    && matches!(
+                        attachment.state,
+                        AttachmentState::Remote
+                            | AttachmentState::Downloaded
+                            | AttachmentState::Failed
+                    ),
                 active,
                 tap,
             ));
@@ -802,8 +835,8 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
         content = content.child(label(
             &status,
             22.0,
-            450.0,
-            if m.mine { 0xDDE4FF } else { SOFT },
+            400.0,
+            if m.mine { CHOSEN } else { SOFT },
         ));
     }
     let mut r = row().key(format!("internal-message-{}", m.id)).w_full();
@@ -814,22 +847,33 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
     if !m.mine {
         r = r.child(el().grow(1.0));
     }
-    r.pt(if same_sender { 2.0 } else { 12.0 })
+    r.pt(if same_sender { 0.0 } else { 10.0 })
 }
 fn timeline(s: &ChatState, bottom: f32) -> El {
-    let mut content = col().w_full().padding(28.0).gap(12.0);
+    let height = bottom - TOP;
+    let mut content = col().w_full().min_h(height).padding(24.0).gap(8.0);
     if let Some(t) = s.thread() {
         if t.messages.is_empty() {
             content = content.child(
                 col()
                     .w_full()
                     .center()
-                    .padding(44.0)
+                    .padding(54.0)
                     .gap(12.0)
-                    .child(avatar(&t.name, 118.0))
-                    .child(label("Start a conversation", 37.0, 650.0, INK))
-                    .child(label("Write your first message below.", 29.0, 400.0, SOFT)),
+                    .child(label("No messages yet", 34.0, 500.0, INK))
+                    .child(label(
+                        if t.can_send {
+                            "Write a message below."
+                        } else {
+                            "New messages will appear here."
+                        },
+                        28.0,
+                        400.0,
+                        SOFT,
+                    )),
             );
+        } else {
+            content = content.child(el().grow(1.0));
         }
         let mut previous = None;
         for message in &t.messages {
@@ -842,7 +886,7 @@ fn timeline(s: &ChatState, bottom: f32) -> El {
                 .collect::<Vec<_>>();
             content = content.child(message_row(
                 message,
-                previous == Some(message.mine),
+                previous == Some(message.mine) && message.sender.is_none(),
                 &attachments,
                 s.backend.status.actions_allowed(),
             ));
@@ -866,36 +910,93 @@ fn timeline(s: &ChatState, bottom: f32) -> El {
         })
         .child(content)
 }
-fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
+fn footer_status(s: &ChatState) -> &str {
     let t = s.thread();
-    let mut actions = row().w_full().h(56.0).gap(16.0).center_y();
-    let text_status = if let Some(error) = s.error {
+    if let Some(error) = s.error {
         error
-    } else if s.backend.status != BackendStatus::Ready {
-        s.backend.status.label()
     } else if t.is_some_and(|t| t.can_pause) {
         "Delivery in progress"
     } else if t.is_some_and(|t| t.can_retry) {
-        "Delivery paused"
+        "Delivery needs attention"
+    } else if t.is_some_and(|t| !t.can_send) {
+        "Sending unavailable in this conversation"
     } else {
         ""
-    };
-    if !text_status.is_empty() {
-        actions = actions.child(label(
-            text_status,
-            25.0,
-            450.0,
-            if s.error.is_some() { RED } else { SOFT },
-        ));
     }
-    actions = actions.child(el().grow(1.0));
+}
+fn footer_has_actions(s: &ChatState) -> bool {
+    !footer_status(s).is_empty()
+        || s.thread()
+            .is_some_and(|t| t.can_pause || t.can_retry || t.unread > 0)
+}
+fn draft_display(s: &ChatState) -> String {
+    editor_display(
+        &s.draft,
+        s.draft_cursor,
+        s.keyboard,
+        if s.supports_import() { 40 } else { 48 },
+        "Message",
+    )
+}
+fn composer_field_height(s: &ChatState) -> f32 {
+    let columns = if s.supports_import() { 20 } else { 25 };
+    let lines = draft_display(s)
+        .split('\n')
+        .map(|line| {
+            line.chars()
+                .map(display_units)
+                .sum::<usize>()
+                .div_ceil(columns)
+                .max(1)
+        })
+        .sum::<usize>()
+        .clamp(1, 3);
+    96.0 + (lines - 1) as f32 * 38.0
+}
+fn footer_height(s: &ChatState) -> f32 {
+    50.0 + composer_field_height(s)
+        + if footer_has_actions(s) { 80.0 } else { 0.0 }
+        + if s.selected_file().is_some() {
+            78.0
+        } else {
+            0.0
+        }
+}
+fn file_size(bytes: u32) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f32 / (1024.0 * 1024.0))
+    }
+}
+fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
+    let t = s.thread();
+    let mut actions = row().w_full().h(72.0).gap(12.0).center_y();
+    let text_status = footer_status(s);
+    if !text_status.is_empty() {
+        actions = actions.child(
+            label(
+                text_status,
+                24.0,
+                400.0,
+                if s.error.is_some() { RED } else { SOFT },
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .max_lines(2),
+        );
+    } else {
+        actions = actions.child(el().grow(1.0));
+    }
     if t.is_some_and(|t| t.can_pause) {
         actions = actions.child(control(
             "signal.control.pause",
             "Pause",
             "Pause delivery",
             115.0,
-            54.0,
+            72.0,
             false,
             s.backend.status.actions_allowed(),
             Tap::Pause,
@@ -906,7 +1007,7 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
             "Retry",
             "Retry delivery",
             115.0,
-            54.0,
+            72.0,
             false,
             s.backend.status.actions_allowed(),
             Tap::Retry,
@@ -917,44 +1018,29 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
             "Mark read",
             "Mark conversation read",
             166.0,
-            54.0,
+            72.0,
             false,
             true,
             Tap::MarkRead,
         ));
     }
-    if s.keyboard {
-        actions = actions.child(control(
-            "signal.control.hidekeyboard",
-            "⌄",
-            "Hide keyboard",
-            82.0,
-            54.0,
-            false,
-            true,
-            Tap::HideKeys,
-        ));
-    }
-    let draft_text = editor_display(&s.draft, s.draft_cursor, s.keyboard, 70, "Message");
+    let draft_text = draft_display(s);
     let file = s.selected_file();
     let text_width = if s.supports_import() { 402.0 } else { 492.0 };
     let input = col()
         .key("signal.control.composer")
         .role("textbox")
         .label("Message composer")
-        .size(
-            text_width,
-            h - 118.0 - if file.is_some() { 78.0 } else { 0.0 },
-        )
-        .radius(28.0)
+        .size(text_width, composer_field_height(s))
+        .radius(34.0)
         .fill(Color::srgb(TILE))
-        .padding(22.0)
+        .padding(20.0)
         .clip_soft(0.0)
         .child(
             label(
                 &draft_text,
-                33.0,
-                430.0,
+                30.0,
+                400.0,
                 if s.draft.is_empty() { SOFT } else { INK },
             )
             .w_full()
@@ -967,24 +1053,32 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
         .size(W as f32, h)
         .fill(Color::srgb(BG))
         .padding(20.0)
-        .gap(9.0)
-        .child(el().w_full().h(2.0).fill(Color::srgb(LINE)))
-        .child(actions);
+        .gap(8.0)
+        .child(el().w_full().h(2.0).fill(Color::srgb(LINE)));
+    if footer_has_actions(s) {
+        footer = footer.child(actions);
+    }
     if let Some(file) = file {
-        let detail = format!("{} · {} KB", cut(&file.name, 27), file.size.div_ceil(1024));
+        let detail = format!("{} · {}", file.name, file_size(file.size));
         footer = footer.child(
             row()
                 .w_full()
                 .h(68.0)
                 .gap(8.0)
                 .center_y()
-                .child(label(&detail, 25.0, 440.0, INK).grow(1.0))
+                .child(
+                    label(&detail, 26.0, 400.0, INK)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .elide_middle(),
+                )
                 .child(control(
                     "signal.control.removefile",
                     "Remove",
                     "Remove selected attachment",
                     132.0,
-                    60.0,
+                    68.0,
                     false,
                     true,
                     Tap::RemoveImported,
@@ -998,7 +1092,7 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
             "+",
             "Attach imported file",
             76.0,
-            94.0,
+            96.0,
             false,
             s.can_attach(),
             Tap::AttachImported,
@@ -1013,23 +1107,33 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
             "Send message"
         },
         164.0,
-        94.0,
+        96.0,
         true,
         s.can_send(),
         Tap::Send,
     )))
 }
 fn key(id: &str, word: &str, w: f32, tap: Tap, active: bool) -> El {
-    let color = if active { BLUE_LIGHT } else { WHITE };
+    let color = if active { CHOSEN } else { WHITE };
     col()
-        .key(format!("signal.key.{id}"))
+        .key(if id == "done" {
+            "signal.control.hidekeyboard".to_owned()
+        } else {
+            format!("signal.key.{id}")
+        })
         .role("button")
-        .label(word)
+        .label(if id == "done" {
+            "Hide keyboard"
+        } else if id == "newline" {
+            "New line"
+        } else {
+            word
+        })
         .size(w, 88.0)
         .radius(15.0)
         .fill(Color::srgb(color))
         .center()
-        .child(label(word, 31.0, 600.0, if active { BLUE } else { INK }))
+        .child(label(word, 30.0, 500.0, INK))
         .on_press(move |s: &mut ChatState, tx: &mut Tx| s.press(tap, tx))
 }
 fn keyboard(s: &ChatState) -> El {
@@ -1064,49 +1168,50 @@ fn keyboard(s: &ChatState) -> El {
         }
         kb = kb.child(r);
     }
-    kb.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center()
-            .child(key(
-                "symbols",
-                if s.symbols { "ABC" } else { "123" },
-                90.0,
-                Tap::Symbols,
-                s.symbols,
-            ))
-            .child(key("period", ".", 60.0, Tap::Key('.'), false))
-            .child(key("cursor-left", "‹", 70.0, Tap::CursorLeft, false))
-            .child(key("space", "space", 218.0, Tap::Key(' '), false))
-            .child(key("cursor-right", "›", 70.0, Tap::CursorRight, false))
-            .child(key("done", "Done", 138.0, Tap::HideKeys, true)),
-    )
+    let mut bottom = row()
+        .w_full()
+        .gap(8.0)
+        .center()
+        .child(key(
+            "symbols",
+            if s.symbols { "ABC" } else { "123" },
+            90.0,
+            Tap::Symbols,
+            s.symbols,
+        ))
+        .child(key("period", ".", 60.0, Tap::Key('.'), false))
+        .child(key("cursor-left", "‹", 70.0, Tap::CursorLeft, false))
+        .child(key(
+            "space",
+            "space",
+            if s.page == Page::New { 218.0 } else { 146.0 },
+            Tap::Key(' '),
+            false,
+        ))
+        .child(key("cursor-right", "›", 70.0, Tap::CursorRight, false));
+    if s.page != Page::New {
+        bottom = bottom.child(key("newline", "↵", 64.0, Tap::Key('\n'), false));
+    }
+    kb.child(bottom.child(key("done", "Done", 138.0, Tap::HideKeys, true)))
 }
 fn inbox(s: &ChatState) -> El {
-    let mut list = col().w_full().padding(28.0).gap(10.0);
+    let mut list = col().w_full().padding(24.0).gap(8.0);
     if s.background_available {
         let words = if s.background_active {
             "Stop background sync"
         } else {
             "Background sync"
         };
-        let mut panel = col()
-            .w_full()
-            .padding(20.0)
-            .gap(14.0)
-            .radius(26.0)
-            .fill(Color::srgb(TILE))
-            .child(control(
-                "signal.control.background",
-                words,
-                words,
-                460.0,
-                74.0,
-                false,
-                true,
-                Tap::Background,
-            ));
+        let mut panel = col().w_full().gap(10.0).child(control(
+            "signal.control.background",
+            words,
+            words,
+            420.0,
+            76.0,
+            false,
+            true,
+            Tap::Background,
+        ));
         if let Some(notice) = s.background_notice {
             panel = panel.child(label(notice, 25.0, 400.0, SOFT).w_full().wrap());
         }
@@ -1123,40 +1228,44 @@ fn inbox(s: &ChatState) -> El {
             } else {
                 s.backend.status.label()
             });
-        let mut panel = col()
-            .w_full()
-            .padding(30.0)
-            .radius(26.0)
-            .gap(20.0)
-            .fill(Color::srgb(TILE))
-            .child(
-                label(status, 36.0, 600.0, INK)
-                    .key("signal.status.backend")
-                    .role("status")
-                    .label("Messaging status"),
-            );
+        let mut status_line = row().w_full().center_y().gap(12.0).child(
+            label(status, 31.0, 500.0, INK)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .key("signal.status.backend")
+                .role("status")
+                .label("Messaging status"),
+        );
         if s.backend.can_refresh
             && !matches!(
                 s.backend.status,
                 BackendStatus::Loading | BackendStatus::Connecting
             )
         {
-            panel = panel.child(control(
+            status_line = status_line.child(control(
                 "signal.control.refresh",
                 "Refresh",
                 "Refresh conversations",
-                250.0,
-                80.0,
+                172.0,
+                76.0,
                 false,
                 true,
                 Tap::Refresh,
             ));
         }
+        let mut panel = col()
+            .w_full()
+            .padding(24.0)
+            .radius(st::ROW_RADIUS * 2.0)
+            .gap(12.0)
+            .fill(Color::srgb(TILE))
+            .child(status_line);
         if s.snapshot.conversations.is_empty() && s.can_create() {
             panel = panel.child(
                 label(
                     "Start a message using a contact or address.",
-                    29.0,
+                    28.0,
                     400.0,
                     SOFT,
                 )
@@ -1167,10 +1276,29 @@ fn inbox(s: &ChatState) -> El {
         list = list.child(panel);
     }
     if s.backend.unsupported_groups > 0 {
-        list = list.child(col().w_full().padding(24.0).radius(24.0).fill(Color::srgb(TILE))
-            .child(label(&format!("{} unsupported group events are retained in protected storage.", s.backend.unsupported_groups), 29.0, 500.0, SOFT).w_full().wrap()));
+        list = list.child(
+            col()
+                .w_full()
+                .padding(24.0)
+                .radius(24.0)
+                .fill(Color::srgb(TILE))
+                .child(
+                    label(
+                        &format!(
+                            "{} unsupported group events are retained in protected storage.",
+                            s.backend.unsupported_groups
+                        ),
+                        29.0,
+                        500.0,
+                        SOFT,
+                    )
+                    .w_full()
+                    .wrap(),
+                ),
+        );
     }
     for t in &s.snapshot.conversations {
+        let last = t.messages.last();
         let preview = t
             .messages
             .last()
@@ -1178,37 +1306,60 @@ fn inbox(s: &ChatState) -> El {
                 if m.text.is_empty() && s.backend.attachments.iter().any(|a| a.message == m.id) {
                     "Attachment".into()
                 } else {
-                    cut(&m.text.replace('\n', " "), 36)
+                    m.text.replace('\n', " ")
                 }
             });
+        let preview = match last {
+            Some(m) if m.mine => format!("You: {preview}"),
+            Some(m) if m.sender.is_some() => format!("{}: {preview}", m.sender.as_deref().unwrap()),
+            _ => preview,
+        };
+        let unread = if t.unread > 99 {
+            "99+".to_owned()
+        } else {
+            t.unread.to_string()
+        };
+        let mut title = row().w_full().gap(12.0).center_y().child(
+            label(&t.name, 34.0, if t.unread > 0 { 600.0 } else { 500.0 }, INK)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1),
+        );
+        if let Some(last) = last.filter(|message| !message.timestamp.is_empty()) {
+            let timestamp = last
+                .timestamp
+                .split_once("  ")
+                .map_or(last.timestamp.as_str(), |(date, _)| date);
+            title = title.child(label(timestamp, 22.0, 400.0, SOFT).w(130.0).max_lines(1));
+        }
         let mut tr = row()
             .key(format!("signal.control.conversation.{}", t.id))
             .role("button")
             .label("Open conversation")
             .w_full()
-            .h(138.0)
+            .h(128.0)
             .padding(18.0)
-            .gap(20.0)
-            .radius(24.0)
+            .gap(16.0)
+            .radius(st::ROW_RADIUS * 2.0)
             .fill(Color::srgb(TILE))
             .center_y()
-            .child(avatar(&t.name, 90.0))
+            .child(avatar(&t.name, 78.0))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(9.0)
-                    .child(label(&cut(&t.name, 23), 37.0, 650.0, INK))
-                    .child(label(&preview, 27.0, 430.0, SOFT)),
+                    .gap(5.0)
+                    .child(title)
+                    .child(label(&preview, 27.0, 400.0, SOFT).w_full().max_lines(1)),
             );
         if t.unread > 0 {
             tr = tr.child(
                 col()
-                    .size(46.0, 46.0)
-                    .radius(23.0)
-                    .fill(Color::srgb(BLUE))
+                    .size(52.0, 48.0)
+                    .radius(24.0)
+                    .fill(Color::srgb(KEY))
                     .center()
-                    .child(label(&t.unread.to_string(), 24.0, 650.0, WHITE)),
+                    .child(label(&unread, 23.0, 500.0, WHITE)),
             );
         }
         let id = t.id;
@@ -1221,19 +1372,19 @@ fn inbox(s: &ChatState) -> El {
         .scroll(ScrollSpec::default())
         .child(list)
 }
+fn display_units(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
 fn editor_display(
     field: &str,
     cursor: usize,
     focused: bool,
-    max_chars: usize,
+    max_units: usize,
     placeholder: &str,
 ) -> String {
     if field.is_empty() {
-        return if focused {
-            format!("|{placeholder}")
-        } else {
-            placeholder.into()
-        };
+        return placeholder.into();
     }
     let mut cursor = cursor.min(field.len());
     while !field.is_char_boundary(cursor) {
@@ -1241,15 +1392,26 @@ fn editor_display(
     }
     let before = &field[..cursor];
     let after = &field[cursor..];
-    let prior_count = before.chars().count();
-    let keep_before = prior_count.min(max_chars.saturating_sub(16));
-    let start = before
-        .char_indices()
+    let reserve_after = after.chars().map(display_units).sum::<usize>().min(12);
+    let before_budget = max_units.saturating_sub(reserve_after);
+    let mut kept = 0;
+    let mut by_chars = cursor;
+    for (at, ch) in before.char_indices().rev() {
+        let next = kept + display_units(ch);
+        if next > before_budget {
+            break;
+        }
+        kept = next;
+        by_chars = at;
+    }
+    let by_lines = before
+        .match_indices('\n')
         .rev()
-        .nth(keep_before.saturating_sub(1))
-        .map_or(cursor, |(i, _)| i);
+        .nth(1)
+        .map_or(0, |(i, _)| i + 1);
+    let start = by_chars.max(by_lines);
     let mut out = String::new();
-    if prior_count > keep_before {
+    if start > 0 {
         out.push('…');
     }
     out.push_str(&field[start..cursor]);
@@ -1257,7 +1419,19 @@ fn editor_display(
         out.push('|');
     }
     let mut tail = after.chars();
-    out.extend(tail.by_ref().take(max_chars.saturating_sub(keep_before)));
+    let mut remaining = max_units.saturating_sub(before[start..].chars().map(display_units).sum());
+    let mut lines = before[start..].matches('\n').count();
+    while remaining > 0 {
+        let Some(ch) = tail.next() else { break };
+        let width = display_units(ch);
+        if width > remaining || ch == '\n' && lines >= 2 {
+            out.push('…');
+            return out;
+        }
+        lines += usize::from(ch == '\n');
+        out.push(ch);
+        remaining -= width;
+    }
     if tail.next().is_some() {
         out.push('…');
     }
@@ -1292,12 +1466,16 @@ fn new_conversation(s: &ChatState) -> El {
                 .fill(Color::srgb(TILE))
                 .padding(22.0)
                 .clip_soft(0.0)
-                .child(label(
-                    &recipient,
-                    36.0,
-                    450.0,
-                    if s.recipient.is_empty() { SOFT } else { INK },
-                ))
+                .child(
+                    label(
+                        &recipient,
+                        32.0,
+                        400.0,
+                        if s.recipient.is_empty() { SOFT } else { INK },
+                    )
+                    .w_full()
+                    .max_lines(1),
+                )
                 .on_press(|s: &mut ChatState, tx: &mut Tx| s.press(Tap::Edit, tx)),
         )
         .child(control(
@@ -1347,8 +1525,12 @@ fn new_conversation(s: &ChatState) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(4.0)
-                    .child(label(&cut(&contact.name, 27), 34.0, 600.0, INK))
-                    .child(label(&cut(&contact.address_hint, 33), 25.0, 400.0, SOFT)),
+                    .child(label(&contact.name, 32.0, 500.0, INK).w_full().max_lines(1))
+                    .child(
+                        label(&contact.address_hint, 25.0, 400.0, SOFT)
+                            .w_full()
+                            .max_lines(1),
+                    ),
             );
         if s.can_resolve() {
             item =
@@ -1360,6 +1542,17 @@ fn new_conversation(s: &ChatState) -> El {
         form = form
             .child(label("Contacts", 30.0, 600.0, SOFT))
             .child(contacts);
+    } else if !query.is_empty() && !pending {
+        form = form.child(
+            label(
+                "No saved contacts match. Use an address to continue.",
+                27.0,
+                400.0,
+                SOFT,
+            )
+            .w_full()
+            .wrap(),
+        );
     }
     let bottom = H as f32 - if s.keyboard { KEYS_H } else { HOME_H };
     col()
@@ -1390,8 +1583,17 @@ fn media_view(preview: &AttachmentPreview) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(4.0)
-                .child(label(&cut(&preview.title, 36), 34.0, 650.0, INK))
-                .child(label(&preview.detail, 24.0, 430.0, SOFT)),
+                .child(
+                    label(&preview.title, 34.0, 500.0, INK)
+                        .w_full()
+                        .max_lines(1)
+                        .elide_middle(),
+                )
+                .child(
+                    label(&preview.detail, 24.0, 400.0, SOFT)
+                        .w_full()
+                        .max_lines(1),
+                ),
         );
     let content = match &preview.content {
         PreviewContent::Image(pixels) => col()
@@ -1408,7 +1610,7 @@ fn media_view(preview: &AttachmentPreview) -> El {
             for (at, _) in text.char_indices() {
                 if at - start >= 1024 {
                     lines = lines.child(
-                        label(&text[start..at], 31.0, 430.0, INK)
+                        label(&text[start..at], 30.0, 400.0, INK)
                             .w_full()
                             .wrap()
                             .wrap_anywhere(),
@@ -1418,7 +1620,7 @@ fn media_view(preview: &AttachmentPreview) -> El {
             }
             if start < text.len() {
                 lines = lines.child(
-                    label(&text[start..], 31.0, 430.0, INK)
+                    label(&text[start..], 30.0, 400.0, INK)
                         .w_full()
                         .wrap()
                         .wrap_anywhere(),
@@ -1466,13 +1668,7 @@ pub fn view(s: &ChatState, _: &mut Cx<ChatState>) -> El {
         Page::Thread(_) => {
             // Grow the composer from one line up to a compact mobile cap; the
             // thread always retains its own scroll viewport above it.
-            let composer_h = (216.0 + ((s.draft.chars().count() / 24).min(2) as f32 * 40.0))
-                .min(296.0)
-                + if s.selected_file().is_some() {
-                    78.0
-                } else {
-                    0.0
-                };
+            let composer_h = footer_height(s);
             let composer_top = H as f32 - if s.keyboard { KEYS_H } else { HOME_H } - composer_h;
             root = root.child(timeline(s, composer_top)).child(thread_footer(
                 s,
@@ -1506,3 +1702,7 @@ pub fn view(s: &ChatState, _: &mut Cx<ChatState>) -> El {
             .absolute(303.0, 1584.0),
     )
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

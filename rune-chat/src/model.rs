@@ -32,6 +32,7 @@ impl Delivery {
 pub struct Message {
     pub id: u64,
     pub mine: bool,
+    pub sender: Option<String>,
     pub text: String,
     pub timestamp: String,
     pub delivery: Delivery,
@@ -41,6 +42,7 @@ pub struct Conversation {
     /// Local opaque ID, never a telephone number or service identifier.
     pub id: u64,
     pub name: String,
+    pub group: bool,
     pub messages: Vec<Message>,
     pub unread: u32,
     pub can_send: bool,
@@ -308,6 +310,7 @@ impl DemoEngine {
             .map(|(i, (mine, text, timestamp, delivery))| Message {
                 id: i as u64 + 1,
                 mine,
+                sender: None,
                 text: text.into(),
                 timestamp: timestamp.into(),
                 delivery,
@@ -320,6 +323,7 @@ impl DemoEngine {
                 Conversation {
                     id: 1,
                     name: "Mira".into(),
+                    group: false,
                     messages,
                     unread: 1,
                     can_send: true,
@@ -329,9 +333,11 @@ impl DemoEngine {
                 Conversation {
                     id: 2,
                     name: "Jordan".into(),
+                    group: false,
                     messages: vec![Message {
                         id: 6,
                         mine: false,
+                        sender: None,
                         text: "Thanks for the update!".into(),
                         timestamp: "Yesterday".into(),
                         delivery: Delivery::Delivered,
@@ -386,6 +392,7 @@ impl ChatEngine for DemoEngine {
                 self.data.conversations.push(Conversation {
                     id,
                     name: name.into(),
+                    group: false,
                     messages: Vec::new(),
                     unread: 0,
                     can_send: true,
@@ -424,6 +431,7 @@ impl ChatEngine for DemoEngine {
                 c.messages.push(Message {
                     id,
                     mine: true,
+                    sender: None,
                     text: body.into(),
                     timestamp: "Now".into(),
                     delivery: Delivery::Pending,

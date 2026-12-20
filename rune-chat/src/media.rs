@@ -144,6 +144,7 @@ mod tests {
                     conversations: vec![Conversation {
                         id: 99,
                         name: "Synthetic peer".into(),
+                        group: false,
                         unread: 0,
                         can_send: true,
                         can_pause: false,
@@ -151,6 +152,7 @@ mod tests {
                         messages: vec![Message {
                             id: 7,
                             mine: false,
+                            sender: None,
                             text: String::new(),
                             timestamp: "11:00".into(),
                             delivery: Delivery::Delivered,

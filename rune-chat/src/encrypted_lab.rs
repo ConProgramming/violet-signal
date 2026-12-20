@@ -63,6 +63,7 @@ impl ChatEngine for EncryptedLabEngine {
                 Message {
                     id: m.id,
                     mine: m.mine,
+                    sender: None,
                     text: m.text.clone(),
                     timestamp: String::new(),
                     delivery,
@@ -75,6 +76,7 @@ impl ChatEngine for EncryptedLabEngine {
             conversations: vec![Conversation {
                 id: 1,
                 name: "Bob".into(),
+                group: false,
                 messages,
                 unread: 0,
                 can_send: !self.current.unfinished && !self.current.blocked,

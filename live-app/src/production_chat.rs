@@ -177,6 +177,7 @@ impl Projection {
                 .map(|message| Message {
                     id: message.id,
                     mine: message.mine,
+                    sender: message.sender_label.clone(),
                     text: message.text.clone(),
                     timestamp: time_label(message.timestamp, zone),
                     delivery: delivery(message.delivery),
@@ -185,6 +186,7 @@ impl Projection {
             result.snapshot.conversations.push(Conversation {
                 id: conversation.id,
                 name: conversation.name.clone(),
+                group: false,
                 messages,
                 unread: conversation.unread,
                 can_send: true,
@@ -202,11 +204,12 @@ impl Projection {
                 .skip(group.messages.len().saturating_sub(VISIBLE_HISTORY))
                 .map(|message| Message {
                     id: message.id, mine: message.mine,
+                    sender: message.sender_label.clone(),
                     text: message.text.clone(), timestamp: time_label(message.timestamp, zone),
                     delivery: delivery(message.delivery),
                 }).collect();
             self.snapshot.conversations.push(Conversation {
-                id: group.id, name: group.name.clone(), messages, unread: group.unread,
+                id: group.id, name: group.name.clone(), group: true, messages, unread: group.unread,
                 can_send: group.can_send, can_pause: false, can_retry: group.can_retry,
             });
         }
@@ -219,6 +222,7 @@ impl Drop for Projection {
             conversation.name.zeroize();
             for message in &mut conversation.messages {
                 message.text.zeroize();
+                message.sender.zeroize();
             }
         }
     }
@@ -845,6 +849,7 @@ mod tests {
         let messages = vec![MessageView {
             id: 1,
             mine: true,
+            sender_label: None,
             text: "test only".into(),
             timestamp: 1,
             delivery: StoredDelivery::Uncertain,

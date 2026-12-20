@@ -220,14 +220,10 @@ fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
             target
                 .apply_group_state(synthetic_group_state(key, 2, &members, false))
                 .unwrap();
-            assert!(
-                target.group_conversations().unwrap()[0]
-                    .messages
-                    .last()
-                    .unwrap()
-                    .text
-                    .ends_with("Synthetic outbound group message")
-            );
+            let conversations = target.group_conversations().unwrap();
+            let received = conversations[0].messages.last().unwrap();
+            assert_eq!(received.text, "Synthetic outbound group message");
+            assert!(received.sender_label.is_some());
             alice.mark_submitted(job.id).unwrap();
             let row = alice
                 .messages()

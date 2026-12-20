@@ -38,7 +38,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     rt.touch(2, TouchPhase::Moved, 350.0, 805.0, time + 0.20);
     rt.touch(2, TouchPhase::Ended, 350.0, 805.0, time + 0.30);
     save("scrolling", &mut rt, &mut target)?;
-    tap("signal.control.latest", &mut rt, &mut target, &mut engine)?;
+    // A compact viewport can fit this short fixture without scrolling.
+    if rt.find("signal.control.latest").is_some() {
+        tap("signal.control.latest", &mut rt, &mut target, &mut engine)?;
+    }
     for key in ["signal.key.char-68", "signal.key.char-69", "signal.key.period"] {
         tap(key, &mut rt, &mut target, &mut engine)?;
     }

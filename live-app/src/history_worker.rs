@@ -258,6 +258,7 @@ pub fn merge_history(
             conversation.messages.push(MessageView {
                 id,
                 mine: row.outgoing(),
+                sender_label: None,
                 text: row.body().to_owned(),
                 timestamp: row.timestamp_ms(),
                 delivery: if row.read() {

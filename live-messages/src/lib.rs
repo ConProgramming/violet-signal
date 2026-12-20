@@ -274,6 +274,7 @@ impl Drop for Contact {
 pub struct MessageView {
     pub id: u64,
     pub mine: bool,
+    pub sender_label: Option<String>,
     pub text: String,
     pub timestamp: u64,
     pub delivery: Delivery,
@@ -284,6 +285,7 @@ impl MessageView {
         Self {
             id: m.id,
             mine: m.outgoing,
+            sender_label: None,
             text: m.body.clone(),
             timestamp: m.timestamp,
             delivery: m.state,
@@ -294,6 +296,7 @@ impl MessageView {
 impl Drop for MessageView {
     fn drop(&mut self) {
         self.text.zeroize();
+        self.sender_label.zeroize();
     }
 }
 pub struct ConversationView {
