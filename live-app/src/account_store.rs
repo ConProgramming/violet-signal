@@ -138,11 +138,22 @@ impl AccountStore {
     /// Must be called in the foreground. Every operation gets a fresh, scoped
     /// key from the trusted OS and releases it before returning to the UI.
     pub fn open() -> Result<Self, String> {
-        Self::open_with(
+        let paths = Paths::at(Path::new(ROOT));
+        let store = Self::open_with(
             Paths::at(Path::new(ROOT)),
             |key| credential_vault::wrap(SLOT, key),
-            |wrapper| credential_vault::unwrap(SLOT, wrapper),
-        )
+            |wrapper| credential_vault::unwrap_or_migrate(SLOT, wrapper, |replacement| install_wrapper(&paths, replacement)),
+        )?;
+        // A crash after the atomic rename but before acknowledgment may leave
+        // the new wrapper already readable. Retry only after the file and
+        // containing directory have been synchronized again.
+        if let Ok(Some(wrapper)) = read_wrapper(&paths.wrapper) {
+            if File::open(&paths.wrapper).and_then(|file| file.sync_all()).is_ok()
+                && File::open(Path::new(ROOT)).and_then(|dir| dir.sync_all()).is_ok() {
+                let _ = credential_vault::acknowledge_migration(SLOT, &wrapper);
+            }
+        }
+        Ok(store)
     }
 
     /// Select the appropriate recovery screen from file existence alone.

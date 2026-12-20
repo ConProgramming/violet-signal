@@ -747,12 +747,25 @@ pub struct MessageStore {
 impl MessageStore {
     #[cfg(feature = "linked-account")]
     pub fn open(account: &signal_live_link::LinkedAccount) -> Result<Self> {
-        Self::open_wrapped(
-            Path::new("/data"),
+        let root = Path::new("/data");
+        let paths = Paths::at(root);
+        let store = Self::open_wrapped(
+            root,
             AccountSeed::from_linked(account)?,
             |key| violet::credential_vault::wrap(SLOT, key),
-            |wrapper| violet::credential_vault::unwrap(SLOT, wrapper),
-        )
+            |wrapper| violet::credential_vault::unwrap_or_migrate(SLOT, wrapper, |replacement| {
+                install_wrap(&paths, replacement).map_err(io::Error::other)
+            }),
+        )?;
+        // Retire the prior binding only after the replacement key wrapper and
+        // its directory are durable, including after an interrupted upgrade.
+        if let Ok(Some(wrapper)) = read_wrap(&paths.wrapper) {
+            if File::open(&paths.wrapper).and_then(|file| file.sync_all()).is_ok()
+                && File::open(root).and_then(|dir| dir.sync_all()).is_ok() {
+                let _ = violet::credential_vault::acknowledge_migration(SLOT, &wrapper);
+            }
+        }
+        Ok(store)
     }
     fn open_wrapped(
         root: &Path,

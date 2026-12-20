@@ -18,7 +18,28 @@ cannot be opened, and the recovery screen does not offer reset or relinking.
 Reopening the original approved executable can recover access while the
 encrypted state and wrapper remain intact.
 
-## Proposed trusted migration boundary
+## Local migration integration
+
+The account and message stores now request a platform-authorized rewrap if the
+current wrapper cannot be opened. They atomically replace the wrapper using
+their existing file and directory synchronization path, then acknowledge only
+a durably synchronized replacement. An interrupted acknowledgment is retried
+on the next successful open. The encrypted journals and their data keys keep
+the same format and contents.
+
+The corresponding OS and Store updates must be present before using an
+artifact with the `credential-migration` policy. The initial protected
+release is registered by the genuine Store after checking its GitHub owner and
+repository identities, release, immutable tag commit and bundle digest. Its
+declared slots are `signal-account` and `signal-messages`. The platform
+requires a later protected release to advance both the release ID and numeric
+version and asks the owner to migrate its existing protected data before
+committing the exact staged executable. Previous unproven sideloads remain
+fail-closed because their publisher identity was never registered. The current
+verified candidate still uses the original fresh-install-only policy; the new
+policy requires combined native validation before a general release.
+
+## Trusted migration boundary
 
 An authenticated migration requires coordinated AppStore, Runtime, trusted
 Display and Storage work before offering normal Signal updates.
@@ -74,7 +95,4 @@ unavailable.
 - Verify actual Store, direct installer and OTA paths. A receipt for one
   path must not authorize another origin or bypass the canonical entry check.
 
-This repository implements only the app-side fail-closed behavior and
-synthetic upgrade refusal regression tests. Introducing a generic rewrap
-operation in the current credential ABI without the trusted installer receipt
-would weaken the existing guarantees, so no new migration ioctl is added here.
+The app-side migration support depends on the installer-authorized OS receipt. Older operating systems without that support retain the same fail-closed behavior. Synthetic and isolated platform tests do not establish live-service compatibility or migrate any real account.
