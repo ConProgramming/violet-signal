@@ -690,14 +690,19 @@ fn control(
     b
 }
 fn initials(s: &str) -> String {
-    s.split_whitespace()
-        .filter_map(|part| part.chars().next())
+    let initials = s.split_whitespace()
+        .filter_map(|part| part.chars().find(|ch| ch.is_alphanumeric()))
         .take(2)
         .collect::<String>()
         .to_uppercase()
         .chars()
         .take(2)
-        .collect()
+        .collect::<String>();
+    if initials.is_empty() {
+        s.chars().find(|ch| !ch.is_whitespace()).into_iter().collect()
+    } else {
+        initials
+    }
 }
 fn avatar(name: &str, size: f32) -> El {
     col()

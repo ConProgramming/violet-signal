@@ -1,6 +1,14 @@
 use super::*;
 use rune_runtime::{Runtime, TouchPhase};
 
+#[test]
+fn contact_initials_skip_label_separators_and_punctuation() {
+    assert_eq!(initials("Alex (demo)"), "AD");
+    assert_eq!(initials("Contact · 32323232"), "C3");
+    assert_eq!(initials("Привет мир"), "ПМ");
+    assert_eq!(initials("☆"), "☆");
+}
+
 struct Fixture {
     opened: bool,
     sent: Vec<String>,
