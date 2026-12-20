@@ -26,11 +26,15 @@ receipts use the existing Violet app and encrypted Storage interfaces.
   continue the existing connection, encrypted message sync and durable outbox
   processing while behind another app. A content-free native notification
   reports incoming activity.
-- The same active session may renew its ten-minute watchdog while healthy,
-  awake and unlocked. It ends immediately on screen lock, sleep, trusted
-  overlays, memory pressure or loss of authorization. The app
-  discards its Rune view when hidden and never reopens its vault in the
-  background. Older runtimes use foreground-only messaging.
+- A healthy session may renew its ten-minute watchdog within its approved
+  scope. Awake-only runtimes end the session on lock or screen-off. A runtime
+  supporting the separately approved locked scope may retain the warmed
+  transport through lock and screen-off while CPU and network execution
+  continue. Trusted overlays, memory pressure and authorization loss revoke
+  either scope. The app discards its Rune view when hidden and cannot open a
+  fresh vault while hidden or locked. Runtimes without background-session support use
+  foreground-only messaging. See [BACKGROUND.md](BACKGROUND.md) for the
+  scope and revocation details.
 - Normal in-place upgrades require trusted installer and credential migration
   work described in [UPGRADE.md](UPGRADE.md).
 - Existing GroupV2 conversations are discovered from authenticated incoming
