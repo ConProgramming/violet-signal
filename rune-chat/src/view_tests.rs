@@ -5,6 +5,8 @@ struct Fixture {
     opened: bool,
     sent: Vec<String>,
     long_history: bool,
+    unread: u32,
+    marked_read: usize,
 }
 
 impl ChatEngine for Fixture {
@@ -48,7 +50,7 @@ impl ChatEngine for Fixture {
                 id: 7,
                 name: "Illustration and editorial project discussion for next week".into(),
                 group: true,
-                unread: 0,
+                unread: self.unread,
                 can_send: true,
                 can_pause: false,
                 can_retry: false,
@@ -62,6 +64,10 @@ impl ChatEngine for Fixture {
             Intent::Send { text, .. } => self.sent.push(text.clone()),
             Intent::OpenAttachment { .. } => self.opened = true,
             Intent::CloseAttachment => self.opened = false,
+            Intent::MarkRead { conversation: 7 } => {
+                self.unread = 0;
+                self.marked_read += 1;
+            }
             _ => {}
         }
         Ok(Outcome::Updated)
@@ -119,20 +125,29 @@ fn group_title_and_timeline_fit_and_multiline_controls_work() {
         opened: false,
         sent: Vec::new(),
         long_history: false,
+        unread: 1,
+        marked_read: 0,
     };
     let mut rt = crate::runtime(&engine, Some(7));
     let mut bytes = vec![0; W as usize * H as usize * 4];
-    capture(&mut rt, &mut bytes, "rune-group-incoming.ppm");
+    capture(&mut rt, &mut bytes, "rune-group-unread.ppm");
     let elements = rt.elements();
     let title = elements
         .iter()
         .find(|item| item.key.as_deref() == Some("internal-thread-title"))
         .unwrap();
-    let new = elements
+    let mark_read = elements
         .iter()
-        .find(|item| item.key.as_deref() == Some("signal.control.new"))
+        .find(|item| item.key.as_deref() == Some("signal.control.read"))
         .unwrap();
-    assert!(title.visible[0] + title.visible[2] <= new.visible[0]);
+    assert!(title.visible[0] + title.visible[2] <= mark_read.visible[0]);
+    assert!(mark_read.visible[1] + mark_read.visible[3] <= TOP);
+    assert!(rt.find("signal.control.new").is_none());
+    assert_eq!(engine.marked_read, 0);
+    tap(&mut rt, &mut engine, "signal.control.read", 0.07);
+    assert_eq!(engine.marked_read, 1);
+    capture(&mut rt, &mut bytes, "rune-group-incoming.ppm");
+    assert!(rt.find("signal.control.read").is_none());
     let tree = crate::snapshot(&rt, "signal");
     let message = tree
         .elements
@@ -144,6 +159,13 @@ fn group_title_and_timeline_fit_and_multiline_controls_work() {
         .iter()
         .find(|item| item.id == "signal.control.composer")
         .unwrap();
+    let attachment = tree
+        .elements
+        .iter()
+        .find(|item| item.id == "signal.control.attachment.1.0")
+        .unwrap();
+    assert_eq!(attachment.label, "Open attachment");
+    assert!(attachment.rect[2] >= 300 && attachment.rect[3] >= 88);
     let message_bottom = message.rect[1] + message.rect[3];
     assert!(message_bottom <= composer.rect[1]);
     assert!(composer.rect[1] - message_bottom < 120);
@@ -179,6 +201,13 @@ fn group_title_and_timeline_fit_and_multiline_controls_work() {
     assert!(!media.contains("Meeting-notes") && !media.contains("synthetic review meeting"));
     tap(&mut rt, &mut engine, "signal.control.attachment.close", 0.8);
     assert!(!engine.opened);
+    capture(&mut rt, &mut bytes, "rune-group-file-row.ppm");
+    tap(&mut rt, &mut engine, "signal.control.back", 0.9);
+    capture(&mut rt, &mut bytes, "rune-group-inbox.ppm");
+    assert!(rt.find("signal.control.new").is_some());
+    tap(&mut rt, &mut engine, "signal.control.new", 1.0);
+    capture(&mut rt, &mut bytes, "rune-group-new.ppm");
+    assert!(rt.find("signal.control.recipient").is_some());
 }
 
 #[test]
@@ -187,6 +216,8 @@ fn a_long_timeline_follows_latest_without_stealing_an_older_scroll() {
         opened: false,
         sent: Vec::new(),
         long_history: true,
+        unread: 0,
+        marked_read: 0,
     };
     let mut rt = crate::runtime(&engine, Some(7));
     let mut bytes = vec![0; W as usize * H as usize * 4];

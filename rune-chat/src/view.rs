@@ -521,9 +521,11 @@ impl ChatState {
                     conversation: self.active_id().unwrap(),
                 })
             }
-            Tap::MarkRead if self.active_id().is_some() => self.intents.push(Intent::MarkRead {
-                conversation: self.active_id().unwrap(),
-            }),
+            Tap::MarkRead if self.thread().is_some_and(|t| t.unread > 0) => {
+                self.intents.push(Intent::MarkRead {
+                    conversation: self.active_id().unwrap(),
+                });
+            }
             Tap::Start
                 if self.page == Page::New
                     && self.can_resolve()
@@ -605,7 +607,7 @@ fn header(s: &ChatState) -> El {
             "Signal".to_owned(),
             s.snapshot.source.clone(),
             Tap::Home,
-            control(
+            Some(control(
                 "signal.control.new",
                 "New",
                 "New conversation",
@@ -614,13 +616,13 @@ fn header(s: &ChatState) -> El {
                 true,
                 s.can_create(),
                 Tap::New,
-            ),
+            )),
         ),
         Page::New => (
             "New message".to_owned(),
             String::new(),
             Tap::Cancel,
-            control(
+            Some(control(
                 "signal.control.cancel",
                 "Cancel",
                 "Cancel new conversation",
@@ -629,7 +631,7 @@ fn header(s: &ChatState) -> El {
                 false,
                 true,
                 Tap::Cancel,
-            ),
+            )),
         ),
         Page::Thread(_) => (
             s.thread().map_or("Conversation".into(), |t| t.name.clone()),
@@ -639,16 +641,18 @@ fn header(s: &ChatState) -> El {
                 String::new()
             },
             Tap::Back,
-            control(
-                "signal.control.new",
-                "New",
-                "New conversation",
-                108.0,
-                76.0,
-                false,
-                s.can_create(),
-                Tap::New,
-            ),
+            s.thread().filter(|t| t.unread > 0).map(|_| {
+                control(
+                    "signal.control.read",
+                    "Mark read",
+                    "Mark conversation read",
+                    166.0,
+                    76.0,
+                    false,
+                    true,
+                    Tap::MarkRead,
+                )
+            }),
         ),
     };
     let subtitle = if s.page == Page::Inbox || s.backend.status == BackendStatus::Ready {
@@ -673,9 +677,6 @@ fn header(s: &ChatState) -> El {
         true,
         back,
     ));
-    if matches!(s.page, Page::Thread(_)) {
-        content = content.child(avatar(&title, 64.0));
-    }
     let mut heading = col().grow(1.0).min_w(0.0).gap(2.0).child(
         label(&title, 35.0, 550.0, INK)
             .key("internal-thread-title")
@@ -685,7 +686,10 @@ fn header(s: &ChatState) -> El {
     if !subtitle.is_empty() {
         heading = heading.child(label(&subtitle, 24.0, 400.0, SOFT).w_full().max_lines(1));
     }
-    content = content.child(heading).child(right);
+    content = content.child(heading);
+    if let Some(right) = right {
+        content = content.child(right);
+    }
     col()
         .absolute(0.0, 72.0)
         .w_full()
@@ -797,38 +801,73 @@ fn message_row(m: &Message, same_sender: bool, attachments: &[Attachment], enabl
                 false,
             ),
         };
-        let card = col()
-            .w_full()
-            .radius(18.0)
-            .fill(Color::srgb(WHITE))
-            .padding(18.0)
-            .gap(8.0)
+        let id = format!(
+            "signal.control.attachment.{}.{}",
+            attachment.message, attachment.index
+        );
+        let metadata = col()
+            .gap(6.0)
             .child(
                 label(&attachment.name, 27.0, 500.0, INK)
                     .w_full()
                     .max_lines(2)
                     .elide_middle(),
             )
-            .child(label(&attachment.detail, 23.0, 430.0, SOFT).w_full().wrap())
-            .child(control(
-                &format!(
-                    "signal.control.attachment.{}.{}",
-                    attachment.message, attachment.index
-                ),
-                action,
-                accessible,
-                bubble_w - 80.0,
-                68.0,
-                active
-                    && matches!(
-                        attachment.state,
-                        AttachmentState::Remote
-                            | AttachmentState::Downloaded
-                            | AttachmentState::Failed
-                    ),
-                active,
-                tap,
-            ));
+            .child(
+                label(&attachment.detail, 23.0, 400.0, SOFT)
+                    .w_full()
+                    .max_lines(1),
+            );
+        let card = if matches!(
+            attachment.state,
+            AttachmentState::Remote | AttachmentState::Downloaded | AttachmentState::Failed
+        ) {
+            // The file row is the action. This keeps the private filename
+            // inside the view while exposing the same generic control ID and
+            // a full-size touch surface to the user.
+            let mut card = row()
+                .key(id)
+                .role("button")
+                .label(accessible)
+                .focusable(true)
+                .w_full()
+                .min_h(104.0)
+                .radius(18.0)
+                .fill(Color::srgb(WHITE))
+                .padding(18.0)
+                .gap(16.0)
+                .center_y()
+                .disabled(!active)
+                .child(metadata.grow(1.0).min_w(0.0))
+                .child(label(
+                    &format!("{action} ›"),
+                    26.0,
+                    500.0,
+                    if active { INK } else { SOFT },
+                ));
+            if active {
+                card = card.on_press(move |s: &mut ChatState, tx: &mut Tx| s.press(tap, tx));
+            }
+            card
+        } else {
+            col()
+                .w_full()
+                .radius(18.0)
+                .fill(Color::srgb(WHITE))
+                .padding(18.0)
+                .gap(8.0)
+                .child(metadata.w_full())
+                .child(control(
+                    &id,
+                    action,
+                    accessible,
+                    bubble_w - 80.0,
+                    68.0,
+                    false,
+                    active,
+                    tap,
+                ))
+        };
         content = content.child(card);
     }
     if !status.is_empty() {
@@ -925,9 +964,7 @@ fn footer_status(s: &ChatState) -> &str {
     }
 }
 fn footer_has_actions(s: &ChatState) -> bool {
-    !footer_status(s).is_empty()
-        || s.thread()
-            .is_some_and(|t| t.can_pause || t.can_retry || t.unread > 0)
+    !footer_status(s).is_empty() || s.thread().is_some_and(|t| t.can_pause || t.can_retry)
 }
 fn draft_display(s: &ChatState) -> String {
     editor_display(
@@ -1011,17 +1048,6 @@ fn thread_footer(s: &ChatState, top: f32, h: f32) -> El {
             false,
             s.backend.status.actions_allowed(),
             Tap::Retry,
-        ));
-    } else if t.is_some_and(|t| t.unread > 0) {
-        actions = actions.child(control(
-            "signal.control.read",
-            "Mark read",
-            "Mark conversation read",
-            166.0,
-            72.0,
-            false,
-            true,
-            Tap::MarkRead,
         ));
     }
     let draft_text = draft_display(s);
