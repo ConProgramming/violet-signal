@@ -87,7 +87,9 @@ impl ChatEngine for EncryptedLabEngine {
     }
     fn dispatch(&mut self, intent: &Intent) -> Result<Outcome, String> {
         let next = match intent {
-            Intent::OpenOrCreate { .. } | Intent::OpenContact { .. } => {
+            Intent::OpenOrCreate { .. }
+            | Intent::OpenContact { .. }
+            | Intent::CreateGroup { .. } => {
                 return Err("The encrypted local lab has one peer".into());
             }
             Intent::Refresh => self.store.view(),

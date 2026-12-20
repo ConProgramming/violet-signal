@@ -130,6 +130,8 @@ struct Projection {
     targets: HashMap<u64, ServiceId>,
     groups: HashSet<u64>,
     retry_jobs: HashMap<u64, u64>,
+    group_candidates: Vec<u64>,
+    group_creation_pending: bool,
 }
 
 impl Projection {
@@ -142,6 +144,8 @@ impl Projection {
             targets: HashMap::new(),
             groups: HashSet::new(),
             retry_jobs: HashMap::new(),
+            group_candidates: Vec::new(),
+            group_creation_pending: false,
         }
     }
 
@@ -235,6 +239,7 @@ pub struct ProductionEngine {
     status: BackendStatus,
     resolving: bool,
     navigation: Option<Result<u64, String>>,
+    group_navigation: Option<Result<u64, String>>,
     zone: &'static str,
     own_target: ServiceId,
     preview: Option<AttachmentPreview>,
@@ -267,6 +272,7 @@ impl ProductionEngine {
             status: BackendStatus::Offline,
             resolving: false,
             navigation: None,
+            group_navigation: None,
             zone: violet::time::zone(city),
             own_target,
             preview: None,
@@ -282,13 +288,22 @@ impl ProductionEngine {
     }
 
     fn refresh_projection(&mut self) -> Result<(), String> {
-        let ((mut conversations, contacts, queued, attachments, unsupported_groups), groups) = {
+        let (
+            (mut conversations, contacts, queued, attachments, unsupported_groups),
+            (groups, group_candidates, group_creation_pending),
+        ) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "Protected message storage is unavailable")?;
-            (store.ui_snapshot_with_attachments().map_err(|error| error.to_string())?,
-                store.group_conversations().map_err(|error| error.to_string())?)
+            (
+                store
+                    .ui_snapshot_with_attachments()
+                    .map_err(|error| error.to_string())?,
+                store
+                    .group_conversations_with_creation()
+                    .map_err(|error| error.to_string())?,
+            )
         };
         merge_history(
             self.history.as_ref(),
@@ -302,8 +317,14 @@ impl ProductionEngine {
         ))).collect::<HashMap<_, _>>();
         self.projection = Projection::new(conversations, contacts, queued, self.zone);
         self.projection.merge_groups(groups, self.zone);
-        self.projection.snapshot.conversations.sort_by_key(|conversation|
-            core::cmp::Reverse(order.get(&conversation.id).copied().unwrap_or_default()));
+        self.projection.group_candidates = group_candidates;
+        self.projection.group_creation_pending = group_creation_pending;
+        self.projection
+            .snapshot
+            .conversations
+            .sort_by_key(|conversation| {
+                core::cmp::Reverse(order.get(&conversation.id).copied().unwrap_or_default())
+            });
         if self.history.is_some() {
             self.projection.snapshot.source = "Linked Signal · recent restored history".into();
         }
@@ -338,6 +359,7 @@ impl ProductionEngine {
         self.history = None;
         self.history_focus = None;
         self.navigation = None;
+        self.group_navigation = None;
         self.resolving = false;
     }
 
@@ -374,7 +396,7 @@ impl ProductionEngine {
             match event {
                 Event::Status(status) => self.status = status,
                 Event::Received => received = true,
-                Event::Changed | Event::Navigation(_) => {}
+                Event::Changed | Event::Navigation(_) | Event::GroupNavigation(_) => {}
             }
         }
         if received {
@@ -485,6 +507,7 @@ impl ProductionEngine {
             return Err("Signal is busy. Try again.".into());
         }
         self.navigation = None;
+        self.group_navigation = None;
         self.resolving = true;
         Ok(Outcome::Pending)
     }
@@ -515,6 +538,15 @@ impl ChatEngine for ProductionEngine {
         })
         .chain(contacts)
         .collect()
+    }
+    fn supports_group_creation(&self) -> bool {
+        true
+    }
+    fn group_candidates(&self) -> Vec<u64> {
+        self.projection.group_candidates.clone()
+    }
+    fn group_creation_pending(&self) -> bool {
+        self.projection.group_creation_pending
     }
     fn unsupported_groups(&self) -> usize {
         self.projection.unsupported_groups
@@ -557,6 +589,9 @@ impl ChatEngine for ProductionEngine {
     fn take_navigation(&mut self) -> Option<Result<u64, String>> {
         self.navigation.take()
     }
+    fn take_group_navigation(&mut self) -> Option<Result<u64, String>> {
+        self.group_navigation.take()
+    }
 
     fn dispatch(&mut self, intent: &Intent) -> Result<Outcome, String> {
         match intent {
@@ -577,6 +612,27 @@ impl ChatEngine for ProductionEngine {
                 let address = zeroize::Zeroizing::new(chosen.address_hint.clone());
                 return self.resolve(&address);
             }
+            Intent::CreateGroup { title, contacts } => {
+                if self.status != BackendStatus::Ready || self.projection.group_creation_pending {
+                    return Err("Messaging must be connected before creating a group.".into());
+                }
+                if contacts
+                    .iter()
+                    .any(|contact| !self.projection.group_candidates.contains(contact))
+                {
+                    return Err("A selected contact is unavailable.".into());
+                }
+                self.store_action(|store| {
+                    store.queue_group_creation(
+                        title,
+                        contacts,
+                        Timestamp::from_epoch_millis(now_ms()),
+                    )
+                })?;
+                self.refresh_projection()?;
+                self.wake();
+                return Ok(Outcome::Pending);
+            }
             Intent::Refresh => {
                 if self.status == BackendStatus::Error {
                     self.recover()?;
@@ -588,6 +644,7 @@ impl ChatEngine for ProductionEngine {
                     store.queue_contact_request(Timestamp::from_epoch_millis(now_ms()))
                 })?;
                 self.store_action(|store| store.request_group_refresh())?;
+                self.store_action(|store| store.retry_group_creation_verification())?;
                 if let Some(network) = &self.network {
                     if !network.command(Command::Refresh) {
                         return Err("Signal is busy. Try again.".into());
@@ -777,6 +834,10 @@ impl ChatEngine for ProductionEngine {
                         changed = true;
                     }
                     Event::Changed | Event::Received => update_projection = true,
+                    Event::GroupNavigation(result) => {
+                        self.group_navigation = Some(result);
+                        update_projection = true;
+                    }
                     Event::Navigation(result) => {
                         self.resolving = false;
                         self.navigation = Some(result);
@@ -919,6 +980,7 @@ mod tests {
             status: BackendStatus::Offline,
             resolving: false,
             navigation: None,
+            group_navigation: None,
             zone: "UTC0",
             preview: None,
             imported: None,
@@ -1024,6 +1086,118 @@ mod tests {
     }
 
     #[test]
+    fn rune_new_group_requires_explicit_confirmation_and_authenticated_contacts() {
+        let root =
+            std::env::temp_dir().join(format!("violet-group-create-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let key = [0x42; 32];
+        let mut alice = fixture::open_host(&root, Peer::Alice, &key).unwrap();
+        let mut bob = fixture::open_host(&root, Peer::Bob, &key).unwrap();
+        let own = alice.own_aci();
+        let ts = Timestamp::from_epoch_millis(1734300000000);
+        bob.queue_text(own, "Synthetic profile offer", ts).unwrap();
+        let job = bob.next_queued().unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let encrypted = rt
+            .block_on(bob.prepare_queued(job.id, &[fixture::bundle(&alice).unwrap()]))
+            .unwrap();
+        let raw = fixture::envelope(&bob, &alice, &job, &encrypted[0], 0x48);
+        rt.block_on(alice.receive(&raw, ts)).unwrap();
+        let mut engine = ProductionEngine {
+            own_target: own,
+            store: Arc::new(Mutex::new(alice)),
+            projection: Projection::empty(),
+            network: None,
+            status: BackendStatus::Ready,
+            resolving: false,
+            navigation: None,
+            group_navigation: None,
+            zone: "UTC0",
+            preview: None,
+            imported: None,
+            history: None,
+            history_focus: None,
+        };
+        engine.refresh_projection().unwrap();
+        let candidates = engine.group_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert!(
+            engine
+                .dispatch(&Intent::CreateGroup {
+                    title: "Synthetic rejection".into(),
+                    contacts: vec![SELF_CONTACT_ID]
+                })
+                .is_err()
+        );
+        let mut chat = ChatController::new(engine, "sigchatproof", None);
+        let mut pixels = vec![0; violet::W * violet::H];
+        let mut tap = |chat: &mut ChatController<ProductionEngine>, id: &str, t: u64| {
+            chat.render_pixels(&mut pixels).unwrap();
+            let tree: serde_json::Value = serde_json::from_str(&chat.semantic_json()).unwrap();
+            let item = tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == id)
+                .unwrap();
+            let rect = item["rect"].as_array().unwrap();
+            let x = (rect[0].as_i64().unwrap() + rect[2].as_i64().unwrap() / 2) as i32;
+            let y = (rect[1].as_i64().unwrap() + rect[3].as_i64().unwrap() / 2) as i32;
+            chat.input(Input::Down { x, y, t_us: t });
+            chat.input(Input::Up {
+                x,
+                y,
+                t_us: t + 30_000,
+            });
+            chat.tick();
+        };
+        tap(&mut chat, "signal.control.new", 100_000);
+        tap(&mut chat, "signal.control.new-group", 200_000);
+        for ch in "Private group fixture title".chars() {
+            chat.input(Input::Text(ch));
+        }
+        chat.input(Input::Submit);
+        chat.tick();
+        assert!(
+            !chat
+                .engine()
+                .store
+                .lock()
+                .unwrap()
+                .group_creation_info()
+                .unwrap()
+                .1
+        );
+        let member = format!("signal.control.group-member.{}", candidates[0]);
+        tap(&mut chat, &member, 300_000);
+        tap(&mut chat, "signal.control.create-group", 400_000);
+        assert!(
+            chat.engine()
+                .store
+                .lock()
+                .unwrap()
+                .group_creation_info()
+                .unwrap()
+                .1
+        );
+        assert!(
+            chat.engine()
+                .store
+                .lock()
+                .unwrap()
+                .group_conversations()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!chat.semantic_json().contains("Private group fixture title"));
+        drop(chat);
+        drop(bob);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rune_composer_commits_to_the_encrypted_signal_outbox() {
         let root =
             std::env::temp_dir().join(format!("violet-signal-rune-{}", rand::random::<u64>()));
@@ -1040,6 +1214,7 @@ mod tests {
             status: BackendStatus::Offline,
             resolving: false,
             navigation: None,
+            group_navigation: None,
             zone: "UTC0",
             preview: None,
             imported: None,
@@ -1158,6 +1333,7 @@ mod tests {
             status: BackendStatus::Offline,
             resolving: false,
             navigation: None,
+            group_navigation: None,
             zone: "UTC0",
             preview: None,
             imported: None,

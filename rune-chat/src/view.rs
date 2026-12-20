@@ -26,12 +26,15 @@ const RED: u32 = st::PROBLEM & 0xFFFFFF;
 const TOP: f32 = 184.0;
 const KEYS_H: f32 = 432.0;
 const HOME_H: f32 = 30.0;
+const MAX_GROUP_TITLE: usize = 64;
+const MAX_GROUP_SELECTION: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Inbox,
     Thread(u64),
     New,
+    Group,
 }
 #[derive(Clone, Copy)]
 enum Tap {
@@ -40,6 +43,9 @@ enum Tap {
     Back,
     Open(u64),
     Contact(u64),
+    NewGroup,
+    GroupContact(u64),
+    CreateGroup,
     Refresh,
     New,
     Edit,
@@ -75,6 +81,7 @@ pub struct ChatState {
     awaiting_navigation: bool,
     drafts: HashMap<u64, String>,
     recipient: String,
+    group_selection: Vec<u64>,
     keyboard: bool,
     shift: bool,
     symbols: bool,
@@ -101,6 +108,9 @@ impl ChatState {
             backend: BackendUi {
                 status: BackendStatus::Ready,
                 contacts: Vec::new(),
+                supports_group_creation: false,
+                group_candidates: Vec::new(),
+                group_creation_pending: false,
                 attachments: Vec::new(),
                 attachment_conversations: Vec::new(),
                 compose_attachment: None,
@@ -113,6 +123,7 @@ impl ChatState {
             awaiting_navigation: false,
             drafts: HashMap::new(),
             recipient: String::new(),
+            group_selection: Vec::new(),
             keyboard: false,
             shift: false,
             symbols: false,
@@ -153,6 +164,30 @@ impl ChatState {
     }
     fn can_create(&self) -> bool {
         self.snapshot.can_create_conversation && self.backend.status.actions_allowed()
+    }
+    fn group_form(&self) -> bool {
+        self.page == Page::Group
+    }
+    fn recipient_form(&self) -> bool {
+        matches!(self.page, Page::New | Page::Group)
+    }
+    fn can_open_group_form(&self) -> bool {
+        self.backend.supports_group_creation
+            && self.backend.status == BackendStatus::Ready
+            && !self.backend.group_creation_pending
+            && !self.backend.group_candidates.is_empty()
+    }
+    fn can_submit_group(&self) -> bool {
+        self.group_form()
+            && self.can_open_group_form()
+            && !self.awaiting_navigation
+            && self.intents.is_empty()
+            && !self.recipient.trim().is_empty()
+            && !self.group_selection.is_empty()
+            && self
+                .group_selection
+                .iter()
+                .all(|id| self.backend.group_candidates.contains(id))
     }
     fn can_resolve(&self) -> bool {
         self.can_create() && !self.resolving_recipient() && self.intents.is_empty()
@@ -219,6 +254,7 @@ impl ChatState {
         self.blur();
         self.draft.zeroize();
         self.recipient.zeroize();
+        self.group_selection.clear();
         for draft in self.drafts.values_mut() {
             draft.zeroize();
         }
@@ -245,6 +281,10 @@ impl ChatState {
         for intent in &mut self.intents {
             match intent {
                 Intent::OpenOrCreate { recipient } => recipient.zeroize(),
+                Intent::CreateGroup { title, contacts } => {
+                    title.zeroize();
+                    contacts.clear();
+                }
                 Intent::Send { text, .. } | Intent::SendAttachment { text, .. } => text.zeroize(),
                 _ => {}
             }
@@ -252,8 +292,13 @@ impl ChatState {
         self.intents.clear();
     }
     fn editor(&mut self) -> (&mut String, &mut usize, usize) {
-        let (field, cursor, max) = if self.page == Page::New {
-            (&mut self.recipient, &mut self.recipient_cursor, 160)
+        let (field, cursor, max) = if self.recipient_form() {
+            let limit = if self.group_form() {
+                MAX_GROUP_TITLE
+            } else {
+                160
+            };
+            (&mut self.recipient, &mut self.recipient_cursor, limit)
         } else {
             (
                 &mut self.draft,
@@ -269,8 +314,8 @@ impl ChatState {
     }
     pub fn typed(&mut self, ch: char) {
         if !self.keyboard
-            || (ch.is_control() && (ch != '\n' || self.page == Page::New))
-            || self.page == Page::New && self.awaiting_navigation
+            || (ch.is_control() && (ch != '\n' || self.recipient_form()))
+            || self.recipient_form() && self.awaiting_navigation
         {
             return;
         }
@@ -281,7 +326,7 @@ impl ChatState {
         }
     }
     pub fn backspace(&mut self) {
-        if !self.keyboard || self.page == Page::New && self.awaiting_navigation {
+        if !self.keyboard || self.recipient_form() && self.awaiting_navigation {
             return;
         }
         let (field, cursor, _) = self.editor();
@@ -295,7 +340,7 @@ impl ChatState {
         }
     }
     pub fn delete_forward(&mut self) {
-        if !self.keyboard || self.page == Page::New && self.awaiting_navigation {
+        if !self.keyboard || self.recipient_form() && self.awaiting_navigation {
             return;
         }
         let (field, cursor, _) = self.editor();
@@ -304,7 +349,7 @@ impl ChatState {
         }
     }
     pub fn move_cursor(&mut self, forward: bool) {
-        if !self.keyboard || self.page == Page::New && self.awaiting_navigation {
+        if !self.keyboard || self.recipient_form() && self.awaiting_navigation {
             return;
         }
         let (field, cursor, _) = self.editor();
@@ -323,7 +368,10 @@ impl ChatState {
         if !self.keyboard {
             return;
         }
-        if self.page == Page::New {
+        if self.group_form() {
+            // Creating a group requires tapping its explicit confirmation.
+            self.keyboard = false;
+        } else if self.page == Page::New {
             self.press(Tap::Start, tx);
         } else if self.selected_file().is_none() {
             self.press(Tap::Send, tx);
@@ -370,11 +418,16 @@ impl ChatState {
                     }
                 } else if matches!(
                     intent,
-                    Intent::OpenOrCreate { .. } | Intent::OpenContact { .. }
+                    Intent::OpenOrCreate { .. }
+                        | Intent::OpenContact { .. }
+                        | Intent::CreateGroup { .. }
                 ) {
                     // Updated/Pending means a queued recipient lookup. Its result
                     // may already be waiting in take_navigation on this same tick.
                     self.awaiting_navigation = true;
+                    if self.group_form() {
+                        self.keyboard = false;
+                    }
                 }
             }
             Err(_) => {
@@ -384,15 +437,25 @@ impl ChatState {
                         "Import a file first, or remove the other chat’s selection."
                     }
                     Intent::SendAttachment { .. } => "Could not queue the file. Try again.",
+                    Intent::CreateGroup { .. } => {
+                        "Could not start group creation. Check selected contacts."
+                    }
                     _ => "Action could not finish. Please try again.",
                 });
             }
         }
     }
-    pub(crate) fn apply_navigation(&mut self, result: Result<u64, String>, tx: &mut Tx) {
+    pub(crate) fn apply_navigation(
+        &mut self,
+        result: Result<u64, String>,
+        group: bool,
+        tx: &mut Tx,
+    ) {
         // A Back, Cancel or focus loss clears this request independently of the backend.
         // Late results may update the inbox through the engine snapshot but never navigate.
-        if self.page != Page::New || !std::mem::take(&mut self.awaiting_navigation) {
+        if self.page != if group { Page::Group } else { Page::New }
+            || !std::mem::take(&mut self.awaiting_navigation)
+        {
             return;
         }
         tx.instant();
@@ -404,11 +467,22 @@ impl ChatState {
                     .iter()
                     .any(|thread| thread.id == id) =>
             {
-                self.recipient.clear();
+                self.recipient.zeroize();
                 self.recipient_cursor = 0;
+                self.group_selection.clear();
                 self.open(id, tx);
             }
-            _ => self.error = Some("Could not find that recipient. Please try again."),
+            _ => {
+                self.error = Some(if self.group_form() {
+                    if self.backend.group_creation_pending {
+                        "Group creation needs verification. Refresh from the inbox."
+                    } else {
+                        "Group creation failed. Check selected contacts and try again."
+                    }
+                } else {
+                    "Could not find that recipient. Please try again."
+                })
+            }
         }
     }
     fn press(&mut self, tap: Tap, tx: &mut Tx) {
@@ -436,8 +510,9 @@ impl ChatState {
                 self.save_draft();
                 self.page = Page::Inbox;
                 self.keyboard = false;
-                self.recipient.clear();
+                self.recipient.zeroize();
                 self.recipient_cursor = 0;
+                self.group_selection.clear();
                 self.awaiting_navigation = false;
                 self.error = None;
             }
@@ -452,6 +527,37 @@ impl ChatState {
                 self.symbols = false;
                 self.error = None;
             }
+            Tap::NewGroup
+                if self.page == Page::New
+                    && self.can_open_group_form()
+                    && !self.awaiting_navigation =>
+            {
+                self.page = Page::Group;
+                self.recipient.zeroize();
+                self.recipient_cursor = 0;
+                self.group_selection.clear();
+                self.keyboard = true;
+                self.error = None;
+            }
+            Tap::GroupContact(id)
+                if self.group_form()
+                    && !self.awaiting_navigation
+                    && self.backend.group_candidates.contains(&id) =>
+            {
+                if let Some(index) = self
+                    .group_selection
+                    .iter()
+                    .position(|selected| *selected == id)
+                {
+                    self.group_selection.remove(index);
+                } else if self.group_selection.len() < MAX_GROUP_SELECTION {
+                    self.group_selection.push(id);
+                }
+            }
+            Tap::CreateGroup if self.can_submit_group() => self.intents.push(Intent::CreateGroup {
+                title: self.recipient.trim().to_owned(),
+                contacts: self.group_selection.clone(),
+            }),
             Tap::Contact(contact) if self.page == Page::New && self.can_resolve() => {
                 self.intents.push(Intent::OpenContact { contact })
             }
@@ -632,6 +738,25 @@ fn header(s: &ChatState) -> El {
                 true,
                 Tap::Cancel,
             )),
+        ),
+        Page::Group => (
+            "New group".to_owned(),
+            String::new(),
+            Tap::Cancel,
+            control(
+                "signal.control.cancel",
+                if s.awaiting_navigation {
+                    "Back"
+                } else {
+                    "Cancel"
+                },
+                "Leave group form",
+                128.0,
+                76.0,
+                false,
+                true,
+                Tap::Cancel,
+            ),
         ),
         Page::Thread(_) => (
             s.thread().map_or("Conversation".into(), |t| t.name.clone()),
@@ -1210,12 +1335,12 @@ fn keyboard(s: &ChatState) -> El {
         .child(key(
             "space",
             "space",
-            if s.page == Page::New { 218.0 } else { 146.0 },
+            if s.recipient_form() { 218.0 } else { 146.0 },
             Tap::Key(' '),
             false,
         ))
         .child(key("cursor-right", "›", 70.0, Tap::CursorRight, false));
-    if s.page != Page::New {
+    if !s.recipient_form() {
         bottom = bottom.child(key("newline", "↵", 64.0, Tap::Key('\n'), false));
     }
     kb.child(bottom.child(key("done", "Done", 138.0, Tap::HideKeys, true)))
@@ -1245,11 +1370,13 @@ fn inbox(s: &ChatState) -> El {
     }
     if s.backend.status != BackendStatus::Ready
         || s.snapshot.conversations.is_empty()
+        || s.backend.group_creation_pending
         || s.error.is_some()
     {
-        let status = s
-            .error
-            .unwrap_or(if s.backend.status == BackendStatus::Ready {
+        let status = s.error.unwrap_or(
+            if s.backend.status == BackendStatus::Ready && s.backend.group_creation_pending {
+                "Group creation pending verification"
+            } else if s.backend.status == BackendStatus::Ready {
                 "No conversations yet"
             } else {
                 s.backend.status.label()
@@ -1518,6 +1645,41 @@ fn new_conversation(s: &ChatState) -> El {
             s.can_resolve() && !s.recipient.trim().is_empty(),
             Tap::Start,
         ));
+    if s.backend.supports_group_creation {
+        form = form.child(control(
+            "signal.control.new-group",
+            "New group",
+            "New group",
+            664.0,
+            88.0,
+            false,
+            s.can_open_group_form() && !pending,
+            Tap::NewGroup,
+        ));
+        if s.backend.group_creation_pending {
+            form = form.child(
+                label(
+                    "Group creation pending. Refresh from the inbox to verify.",
+                    26.0,
+                    400.0,
+                    SOFT,
+                )
+                .w_full()
+                .wrap(),
+            );
+        } else if s.backend.group_candidates.is_empty() {
+            form = form.child(
+                label(
+                    "You can add contacts who have messaged you.",
+                    26.0,
+                    400.0,
+                    SOFT,
+                )
+                .w_full()
+                .wrap(),
+            );
+        }
+    }
     if let Some(error) = s.error {
         form = form.child(label(error, 27.0, 450.0, RED).w_full().wrap());
     }
@@ -1587,6 +1749,108 @@ fn new_conversation(s: &ChatState) -> El {
         .scroll(ScrollSpec::default())
         .child(form)
 }
+fn new_group(s: &ChatState) -> El {
+    let title = editor_display(
+        &s.recipient,
+        s.recipient_cursor,
+        s.keyboard,
+        37,
+        "Group name",
+    );
+    let count = format!("{} of {} selected", s.group_selection.len(), MAX_GROUP_SELECTION);
+    let mut form = col()
+        .w_full()
+        .gap(16.0)
+        .child(label("Group name", 28.0, 600.0, SOFT))
+        .child(
+            col()
+                .key("signal.control.group-title")
+                .role("textbox")
+                .label("Group name")
+                .w_full()
+                .h(100.0)
+                .radius(26.0)
+                .fill(Color::srgb(TILE))
+                .padding(22.0)
+                .child(
+                    label(
+                        &title,
+                        32.0,
+                        400.0,
+                        if s.recipient.is_empty() { SOFT } else { INK },
+                    )
+                    .w_full()
+                    .max_lines(1),
+                )
+                .disabled(s.awaiting_navigation)
+                .on_press(|s: &mut ChatState, tx: &mut Tx| {
+                    if !s.awaiting_navigation {
+                        s.press(Tap::Edit, tx);
+                    }
+                }),
+        )
+        .child(control(
+            "signal.control.create-group",
+            if s.awaiting_navigation {
+                "Creating…"
+            } else {
+                "Create group"
+            },
+            "Create group",
+            664.0,
+            96.0,
+            true,
+            s.can_submit_group(),
+            Tap::CreateGroup,
+        ))
+        .child(label(&count, 26.0, 500.0, SOFT));
+    if let Some(error) = s.error {
+        form = form.child(label(error, 27.0, 450.0, RED).w_full().wrap());
+    }
+    for contact in s.backend.contacts.iter().filter(|contact| {
+        s.backend.group_candidates.contains(&contact.id) || s.group_selection.contains(&contact.id)
+    }) {
+        let id = contact.id;
+        let selected = s.group_selection.contains(&id);
+        let enabled = !s.awaiting_navigation && (selected || s.group_selection.len() < MAX_GROUP_SELECTION);
+        let mut item = row()
+            .key(format!("signal.control.group-member.{id}"))
+            .role("button")
+            .label(if selected {
+                "Remove selected member"
+            } else {
+                "Select group member"
+            })
+            .w_full()
+            .h(98.0)
+            .radius(24.0)
+            .fill(Color::srgb(if selected { CHOSEN } else { TILE }))
+            .padding(14.0)
+            .gap(18.0)
+            .center_y()
+            .disabled(!enabled)
+            .child(avatar(&contact.name, 66.0))
+            .child(
+                label(&contact.name, 30.0, 500.0, INK)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1),
+            )
+            .child(label(if selected { "✓" } else { "+" }, 35.0, 500.0, SOFT));
+        if enabled {
+            item = item
+                .on_press(move |s: &mut ChatState, tx: &mut Tx| s.press(Tap::GroupContact(id), tx));
+        }
+        form = form.child(item);
+    }
+    let bottom = H as f32 - if s.keyboard { KEYS_H } else { HOME_H };
+    col()
+        .absolute(28.0, TOP + 26.0)
+        .size(664.0, bottom - TOP - 48.0)
+        .scroll(ScrollSpec::default())
+        .child(form)
+}
+
 fn media_view(preview: &AttachmentPreview) -> El {
     let heading = row()
         .w_full()
@@ -1691,6 +1955,7 @@ pub fn view(s: &ChatState, _: &mut Cx<ChatState>) -> El {
     match s.page {
         Page::Inbox => root = root.child(inbox(s)),
         Page::New => root = root.child(new_conversation(s)),
+        Page::Group => root = root.child(new_group(s)),
         Page::Thread(_) => {
             // Grow the composer from one line up to a compact mobile cap; the
             // thread always retains its own scroll viewport above it.

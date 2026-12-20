@@ -72,7 +72,10 @@ pub use libsignal_net_chat::grpc::{
 };
 pub(crate) mod fixture;
 mod groups;
-pub use groups::{GroupMember, GroupSnapshot};
+pub use groups::{
+    GroupCreateMember, GroupMember, GroupSnapshot, MAX_CREATE_MEMBERS, MAX_CREATE_TITLE_BYTES,
+    PreparedGroupCreation,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);

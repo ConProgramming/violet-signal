@@ -3,7 +3,8 @@
 //! source of truth for queued operations, sessions and received messages.
 use libsignal_protocol::{DeviceId, ServiceId, ServiceIdKind, Timestamp};
 use signal_live_link::{
-    DeviceMessage, LinkedAccount, MessagingConnection, MessagingError, MessagingEvent,
+    DeviceMessage, GroupCreateMember, LinkedAccount, MessagingConnection, MessagingError,
+    MessagingEvent,
 };
 use signal_live_messages::{
     Error as StoreError, GroupFetchJob, GroupMemberState, GroupState, MessageStore, OutboxItem,
@@ -44,6 +45,7 @@ pub enum Event {
     // Emitted after committed incoming direct text or authenticated group promotion.
     Received,
     Navigation(Result<u64, String>),
+    GroupNavigation(Result<u64, String>),
 }
 
 pub struct NetworkWorker {
@@ -350,9 +352,18 @@ async fn process_next_work(
     store: &SharedStore,
     events: &mpsc::Sender<Event>,
 ) -> WorkResult<bool> {
-    if send_next(connection, account, store, events).await? { return Ok(true); }
-    if upload_next_attachment(connection, account, store, events).await? { return Ok(true); }
-    if download_next_attachment(connection, store).await? { return Ok(true); }
+    if send_next(connection, account, store, events).await? {
+        return Ok(true);
+    }
+    if upload_next_attachment(connection, account, store, events).await? {
+        return Ok(true);
+    }
+    if download_next_attachment(connection, store).await? {
+        return Ok(true);
+    }
+    if create_next_group(connection, account, store, events).await? {
+        return Ok(true);
+    }
     refresh_next_group(connection, account, store, events).await
 }
 
@@ -793,9 +804,129 @@ async fn send_next(
     Ok(true)
 }
 
+/// One owner-selected durable group creation. A missing PUT response is never
+/// permission to create another group; only verify the exact reserved group key.
+async fn create_next_group(
+    connection: &MessagingConnection,
+    account: &LinkedAccount,
+    store: &SharedStore,
+    events: &mpsc::Sender<Event>,
+) -> WorkResult<bool> {
+    let next = store
+        .lock()
+        .map_err(|_| WorkError::Store)?
+        .next_group_creation();
+    let Some(mut job) = (match next {
+        Ok(job) => job,
+        Err(StoreError::Invalid) => {
+            store
+                .lock()
+                .map_err(|_| WorkError::Store)?
+                .discard_unattempted_group_creation()?;
+            let _ = events.send(Event::GroupNavigation(Err(
+                "A selected contact's profile key is no longer available.".into(),
+            )));
+            return Ok(true);
+        }
+        Err(error) => return Err(error.into()),
+    }) else {
+        return Ok(false);
+    };
+    if let Some(profiles) = job.profiles.take() {
+        let members = profiles
+            .into_iter()
+            .map(|profile| GroupCreateMember {
+                service_id: profile.service_id,
+                profile_key: profile.profile_key,
+            })
+            .collect::<Vec<_>>();
+        let prepared = match connection
+            .prepare_group_creation(&job.master_key, account.pni(), &job.title, &members)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(
+                MessagingError::InvalidInput
+                | MessagingError::Rejected
+                | MessagingError::NotFound
+                | MessagingError::Unsupported,
+            ) => {
+                store
+                    .lock()
+                    .map_err(|_| WorkError::Store)?
+                    .discard_unattempted_group_creation()?;
+                let _ = events.send(Event::GroupNavigation(Err(
+                    "Group profile credentials could not be verified.".into(),
+                )));
+                return Ok(true);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        store
+            .lock()
+            .map_err(|_| WorkError::Store)?
+            .mark_group_creation_attempted(job.id)?;
+        // Regardless of the PUT response, only the authenticated state GET
+        // can commit the local group. The journal survives a cancellation here.
+        let _ = connection.submit_group_creation(prepared).await;
+    }
+    let verified = match connection
+        .fetch_group_state(&job.master_key, account.pni())
+        .await
+    {
+        Ok(snapshot) if snapshot.creation_policy_matches && snapshot.group_id == job.id => {
+            let state = GroupState {
+                group_id: snapshot.group_id,
+                title: snapshot.title.clone(),
+                revision: snapshot.revision,
+                members: snapshot
+                    .members
+                    .iter()
+                    .map(|member| GroupMemberState {
+                        service_id: member.service_id,
+                        administrator: member.administrator,
+                        joined_revision: member.joined_revision,
+                    })
+                    .collect(),
+                announcements_only: snapshot.announcements_only,
+                terminated: snapshot.terminated,
+                disappearing_seconds: snapshot.disappearing_seconds,
+            };
+            store
+                .lock()
+                .map_err(|_| WorkError::Store)?
+                .finish_group_creation(job.id, state)
+        }
+        Ok(_)
+        | Err(MessagingError::NotFound | MessagingError::Unsupported | MessagingError::Rejected) => {
+            Err(StoreError::Invalid)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match verified {
+        Ok(conversation) => {
+            let _ = events.send(Event::GroupNavigation(Ok(conversation)));
+        }
+        Err(StoreError::Invalid) => {
+            store
+                .lock()
+                .map_err(|_| WorkError::Store)?
+                .defer_group_creation_verification(job.id)?;
+            let _ = events.send(Event::GroupNavigation(Err(
+                "Group creation needs verification. Refresh to check it again.".into(),
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(true)
+}
+
 async fn refresh_group(
-    connection: &MessagingConnection, account: &LinkedAccount, store: &SharedStore,
-    job: &GroupFetchJob, events: &mpsc::Sender<Event>,
+    connection: &MessagingConnection,
+    account: &LinkedAccount,
+    store: &SharedStore,
+    job: &GroupFetchJob,
+    events: &mpsc::Sender<Event>,
 ) -> WorkResult<()> {
     match connection.fetch_group_state(&job.master_key, account.pni()).await {
         Ok(snapshot) => {

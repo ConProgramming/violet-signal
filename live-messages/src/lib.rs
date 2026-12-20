@@ -3,7 +3,10 @@
 //! mutation and its corresponding app record share one encrypted commit.
 mod attachments;
 mod groups;
-pub use groups::{GroupConversationView, GroupFetchJob, GroupId, GroupMemberState, GroupState};
+pub use groups::{
+    GroupConversationView, GroupCreationJob, GroupCreationProfile, GroupFetchJob, GroupId,
+    GroupMemberState, GroupState, MAX_CREATE_MEMBERS, MAX_CREATE_TITLE_BYTES,
+};
 mod contacts;
 mod outbound_media;
 pub use attachments::{
@@ -637,8 +640,9 @@ impl Journal {
         }
         item.state = state;
         if item.kind == QueueKind::GroupText {
-            let message = item.message.ok_or(Error::State)?;
-            groups::update_group_delivery(self, message)?;
+            if let Some(message) = item.message {
+                groups::update_group_delivery(self, message)?;
+            }
             return Ok(());
         }
         if let Some(message) = item.message {
@@ -2376,14 +2380,32 @@ fn submit_in(s: &mut Journal, id: u64, own: ServiceId) -> Result<()> {
             sent_content(service(&q.target)?, q.timestamp, content.data.ok_or(Error::State)?),
         ))
     } else if q.kind == QueueKind::GroupText
-        && s.outbox.iter().filter(|other| other.kind == QueueKind::GroupText
-            && other.message == q.message && other.id != id).all(|other| other.state >= Delivery::Submitted)
+        && s.outbox
+            .iter()
+            .filter(|other| {
+                other.kind == QueueKind::GroupText
+                    && other.message == q.message
+                    && other.timestamp == q.timestamp
+                    && other.id != id
+            })
+            .all(|other| other.state >= Delivery::Submitted)
     {
         let content = wire::Content::decode(wire::unpad(&q.payload.0).ok_or(Error::State)?)
             .map_err(|_| Error::State)?;
-        let recipients = s.outbox.iter().filter(|other| other.kind == QueueKind::GroupText
-            && other.message == q.message).map(|other| service(&other.target)).collect::<Result<Vec<_>>>()?;
-        Some((q.timestamp, groups::group_sent(q.timestamp, content.data.ok_or(Error::State)?, &recipients)))
+        let recipients = s
+            .outbox
+            .iter()
+            .filter(|other| {
+                other.kind == QueueKind::GroupText
+                    && other.message == q.message
+                    && other.timestamp == q.timestamp
+            })
+            .map(|other| service(&other.target))
+            .collect::<Result<Vec<_>>>()?;
+        Some((
+            q.timestamp,
+            groups::group_sent(q.timestamp, content.data.ok_or(Error::State)?, &recipients),
+        ))
     } else {
         None
     };

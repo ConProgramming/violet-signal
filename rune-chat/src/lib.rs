@@ -66,7 +66,12 @@ pub fn pump(rt: &mut Runtime<ChatState>, engine: &mut dyn ChatEngine) -> bool {
     }
     while let Some(result) = engine.take_navigation() {
         refresh(rt, engine);
-        rt.update(|s, tx| s.apply_navigation(result, tx));
+        rt.update(|s, tx| s.apply_navigation(result, false, tx));
+        changed = true;
+    }
+    while let Some(result) = engine.take_group_navigation() {
+        refresh(rt, engine);
+        rt.update(|s, tx| s.apply_navigation(result, true, tx));
         changed = true;
     }
     changed | dispatch_pending(rt, engine)

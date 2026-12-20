@@ -167,6 +167,7 @@ impl Drop for ComposeAttachment {
 pub enum Intent {
     OpenOrCreate { recipient: String },
     OpenContact { contact: u64 },
+    CreateGroup { title: String, contacts: Vec<u64> },
     Refresh,
     MarkRead { conversation: u64 },
     Send { conversation: u64, text: String },
@@ -201,6 +202,15 @@ pub trait ChatEngine {
     fn contacts(&self) -> Vec<Contact> {
         Vec::new()
     }
+    fn supports_group_creation(&self) -> bool {
+        false
+    }
+    fn group_candidates(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    fn group_creation_pending(&self) -> bool {
+        false
+    }
     fn attachments(&self) -> Vec<Attachment> {
         Vec::new()
     }
@@ -228,6 +238,9 @@ pub trait ChatEngine {
     fn take_navigation(&mut self) -> Option<Result<u64, String>> {
         None
     }
+    fn take_group_navigation(&mut self) -> Option<Result<u64, String>> {
+        None
+    }
     fn resolving_recipient(&self) -> bool {
         false
     }
@@ -237,6 +250,9 @@ pub trait ChatEngine {
 pub(crate) struct BackendUi {
     pub status: BackendStatus,
     pub contacts: Vec<Contact>,
+    pub supports_group_creation: bool,
+    pub group_candidates: Vec<u64>,
+    pub group_creation_pending: bool,
     pub attachments: Vec<Attachment>,
     pub attachment_conversations: Vec<u64>,
     pub compose_attachment: Option<ComposeAttachment>,
@@ -251,6 +267,9 @@ impl BackendUi {
         Self {
             status: engine.status(),
             contacts: engine.contacts(),
+            supports_group_creation: engine.supports_group_creation(),
+            group_candidates: engine.group_candidates(),
+            group_creation_pending: engine.group_creation_pending(),
             attachments: engine.attachments(),
             attachment_conversations: engine.attachment_conversations(),
             compose_attachment: engine.compose_attachment(),
@@ -405,6 +424,7 @@ impl ChatEngine for DemoEngine {
                 self.conversation(*contact)?;
                 return Ok(Outcome::Open(*contact));
             }
+            Intent::CreateGroup { .. } => return Err("The demo has no group creation".into()),
             Intent::Refresh => {}
             Intent::DownloadAttachment { .. }
             | Intent::DiscardUpload { .. }

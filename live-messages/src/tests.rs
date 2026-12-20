@@ -33,6 +33,210 @@ fn synthetic_group_state(
 }
 
 #[test]
+fn explicit_group_creation_survives_restart_and_fanout_without_fake_messages() {
+    block_on(async {
+        let trust = KeyPair::generate(&mut rng().unwrap());
+        let alice_f = Fixture::new(61, 1, None, trust.public_key, false);
+        let bob_f = Fixture::new(62, 1, None, trust.public_key, false);
+        let carol_f = Fixture::new(63, 1, None, trust.public_key, false);
+        let mut alice = alice_f.open();
+        let mut bob = bob_f.open();
+        let mut carol = carol_f.open();
+        for store in [&mut alice, &mut bob, &mut carol] {
+            store.prepare_prekeys(ServiceIdKind::Aci, 2).unwrap();
+        }
+        let own = alice.own_aci();
+        for (index, peer) in [&mut bob, &mut carol].into_iter().enumerate() {
+            let stamp = time(100 + index as u64);
+            peer.queue_text(own, "Synthetic direct profile offer", stamp)
+                .unwrap();
+            let job = peer.next_queued().unwrap().unwrap();
+            let outgoing = peer
+                .prepare_queued(job.id, &[bundle(&alice, ServiceIdKind::Aci, true)])
+                .await
+                .unwrap();
+            let raw = envelope(
+                peer.own_aci(),
+                peer.own_device_id(),
+                own,
+                job.timestamp,
+                &outgoing[0],
+                22 + index as u8,
+            );
+            assert!(matches!(
+                alice.receive(&raw, stamp).await.unwrap(),
+                ReceiveOutcome::Message(_)
+            ));
+        }
+        let (_, mut journal) = alice.load().unwrap();
+        let unknown: ServiceId = Aci::from(Uuid::from_bytes([64; 16])).into();
+        journal.contact_for(unknown).unwrap();
+        let unknown_contact = journal.contacts[&unknown.service_id_string()].id;
+        let (seq, _) = alice.load().unwrap();
+        alice.commit(seq, &journal).unwrap();
+        let (selected, pending) = alice.group_creation_info().unwrap();
+        assert_eq!(selected.len(), 2);
+        assert!(!pending && !selected.contains(&unknown_contact));
+        assert!(
+            alice
+                .queue_group_creation("Synthetic creation", &[unknown_contact], time(200))
+                .is_err()
+        );
+        assert!(
+            alice
+                .queue_group_creation("Synthetic creation", &[selected[0], selected[0]], time(200))
+                .is_err()
+        );
+        assert!(
+            alice
+                .queue_group_creation("", &selected, time(200))
+                .is_err()
+        );
+        let id = alice
+            .queue_group_creation("Synthetic creation", &selected, time(200))
+            .unwrap();
+        assert!(
+            alice
+                .queue_group_creation("Duplicate", &selected, time(201))
+                .is_err()
+        );
+        let first = alice.next_group_creation().unwrap().unwrap();
+        assert_eq!(first.id, id);
+        assert_eq!(first.profiles.as_ref().unwrap().len(), 3);
+        for profile in first.profiles.as_ref().unwrap() {
+            let expected = if profile.service_id == own {
+                61
+            } else if profile.service_id == bob.own_aci() {
+                62
+            } else {
+                63
+            };
+            assert_eq!(*profile.profile_key, [expected; 32]);
+        }
+        assert!(alice.group_conversations().unwrap().is_empty());
+        let key = *first.master_key;
+        alice.mark_group_creation_attempted(id).unwrap();
+        assert!(alice.mark_group_creation_attempted(id).is_err());
+        assert!(alice.discard_unattempted_group_creation().is_err());
+        drop(alice);
+        let mut alice = alice_f.open();
+        let reopened = alice.next_group_creation().unwrap().unwrap();
+        assert_eq!(*reopened.master_key, key);
+        assert!(reopened.profiles.is_none());
+        alice.defer_group_creation_verification(id).unwrap();
+        assert!(alice.next_group_creation().unwrap().is_none());
+        assert!(alice.group_creation_info().unwrap().1);
+        alice.retry_group_creation_verification().unwrap();
+        assert!(
+            alice
+                .next_group_creation()
+                .unwrap()
+                .unwrap()
+                .profiles
+                .is_none()
+        );
+        let members = [own, bob.own_aci(), carol.own_aci()];
+        let state = || GroupState {
+            group_id: id,
+            title: "Synthetic creation".into(),
+            revision: 0,
+            members: members
+                .iter()
+                .map(|target| GroupMemberState {
+                    service_id: *target,
+                    administrator: *target == own,
+                    joined_revision: 0,
+                })
+                .collect(),
+            announcements_only: false,
+            terminated: false,
+            disappearing_seconds: 0,
+        };
+        let mut changed = state();
+        changed.members[1].administrator = true;
+        assert!(alice.finish_group_creation(id, changed).is_err());
+        let mut changed = state();
+        changed.members[1].service_id = unknown;
+        assert!(alice.finish_group_creation(id, changed).is_err());
+        let mut changed = state();
+        changed.title = "Unexpected".into();
+        assert!(alice.finish_group_creation(id, changed).is_err());
+        let conversation = alice.finish_group_creation(id, state()).unwrap();
+        assert!(alice.finish_group_creation(id, state()).is_err());
+        let groups = alice.group_conversations().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].can_send && groups[0].messages.is_empty());
+        assert_eq!(groups[0].id, conversation);
+        assert!(!alice.group_creation_info().unwrap().1);
+        let jobs = alice
+            .queued()
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.kind == QueueKind::GroupText)
+            .collect::<Vec<_>>();
+        assert_eq!(jobs.len(), 2);
+        assert!(
+            jobs.iter()
+                .all(|job| job.message_id.is_none() && job.target != own && job.target != unknown)
+        );
+        for (index, peer) in [&mut bob, &mut carol].into_iter().enumerate() {
+            let job = jobs
+                .iter()
+                .find(|job| job.target == peer.own_aci())
+                .unwrap();
+            assert!(alice.group_send_authorized(job.id).unwrap());
+            let outgoing = alice
+                .prepare_queued(job.id, &[bundle(peer, ServiceIdKind::Aci, true)])
+                .await
+                .unwrap();
+            alice.mark_attempted(job.id).unwrap();
+            if index == 0 {
+                assert!(alice.group_conversations().unwrap()[0].can_retry);
+                alice.retry_group(conversation).unwrap();
+                assert_eq!(alice.outbox_item(job.id).unwrap().state, Delivery::Ready);
+                alice.mark_attempted(job.id).unwrap();
+            }
+            let raw = envelope(
+                own,
+                alice.own_device_id(),
+                peer.own_aci(),
+                job.timestamp,
+                &outgoing[0],
+                51 + index as u8,
+            );
+            assert_eq!(
+                peer.receive(&raw, time(300)).await.unwrap(),
+                ReceiveOutcome::Sync
+            );
+            assert_eq!(peer.next_group_fetch().unwrap().unwrap().group_id, id);
+            peer.apply_group_state(state()).unwrap();
+            assert_eq!(peer.group_conversations().unwrap().len(), 1);
+            assert!(peer.group_conversations().unwrap()[0].messages.is_empty());
+            assert_eq!(peer.ui_snapshot_with_attachments().unwrap().4, 0);
+            alice.mark_submitted(job.id).unwrap();
+        }
+        let (_, saved) = alice.load().unwrap();
+        let transcripts = saved
+            .outbox
+            .iter()
+            .filter(|job| job.kind == QueueKind::Sync)
+            .filter_map(|job| {
+                let content = wire::Content::decode(wire::unpad(&job.payload.0)?).ok()?;
+                content.sync?.sent
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(transcripts.len(), 1);
+        let group_update = transcripts[0].message.as_ref().unwrap();
+        assert!(group_update.body.is_none());
+        let context = wire::GroupContextV2::decode(group_update.group.as_deref().unwrap()).unwrap();
+        assert_eq!(context.revision, Some(0));
+        assert_eq!(context.master_key.as_deref(), Some(key.as_slice()));
+        assert_eq!(transcripts[0].unidentified_status.len(), 2);
+        assert!(alice.group_conversations().unwrap()[0].messages.is_empty());
+    });
+}
+
+#[test]
 fn authenticated_group_text_fanout_and_linked_sync_are_durable() {
     block_on(async {
         let mut random = rng().unwrap();

@@ -4,11 +4,16 @@
 use super::*;
 use bincode::Options as _;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+mod creation;
+pub use creation::{
+    GroupCreationJob, GroupCreationProfile, MAX_CREATE_MEMBERS, MAX_CREATE_TITLE_BYTES,
+};
 
 pub type GroupId = [u8; 32];
 const STATE: &str = "signal-group-state-v2";
 const RECEIVE: &str = "signal-group-receive-v2";
 const RECEIVE_MEDIA: &str = "signal-group-receive-media-v1";
+const RECEIVE_CREATION: &str = "signal-group-receive-creation-v1";
 const SEND: &str = "signal-group-send-v2";
 const SEND_MEDIA: &str = "signal-group-send-media-v1";
 const REFRESH: &str = "signal-group-refresh-v2";
@@ -294,6 +299,13 @@ pub(super) fn receive_group(
     } else {
         None
     };
+    let creation = supported
+        && ctx.revision == 0
+        && data.body.is_none()
+        && data.attachments.is_empty()
+        && data.profile_key.as_ref().is_some_and(|key| key.len() == 32)
+        && wire::GroupContextV2::decode(data.group.as_deref().ok_or(Error::Invalid)?)
+            .is_ok_and(|group| group.group_change.is_none());
     let receive = PendingReceive {
         group_id: ctx.group_id,
         revision: ctx.revision,
@@ -305,7 +317,9 @@ pub(super) fn receive_group(
         body,
         raw_envelope: SecretBytes(raw_envelope.to_vec()),
     };
-    if receive.body.is_some() && !data.attachments.is_empty() {
+    if creation {
+        add(s, RECEIVE_CREATION, &receive)?;
+    } else if receive.body.is_some() && !data.attachments.is_empty() {
         add(
             s,
             RECEIVE_MEDIA,
@@ -579,7 +593,7 @@ impl MessageStore {
         let (_, s) = self.load()?;
         for record in &s.deferred {
             let group_id = match record._source.as_str() {
-                RECEIVE | RECEIVE_MEDIA => pending_receive(record)?.0.group_id,
+                RECEIVE | RECEIVE_MEDIA | RECEIVE_CREATION => pending_receive(record)?.0.group_id,
                 SEND | SEND_MEDIA => decode::<PendingSend>(record)?.group_id,
                 REFRESH => decode::<GroupId>(record)?,
                 _ => continue,
@@ -662,12 +676,23 @@ impl MessageStore {
         let receive_jobs = s
             .deferred
             .iter()
-            .filter(|record| matches!(record._source.as_str(), RECEIVE | RECEIVE_MEDIA))
-            .map(|record| Ok((record._id, pending_receive(record)?)))
+            .filter(|record| {
+                matches!(
+                    record._source.as_str(),
+                    RECEIVE | RECEIVE_MEDIA | RECEIVE_CREATION
+                )
+            })
+            .map(|record| {
+                Ok((
+                    record._id,
+                    record._source == RECEIVE_CREATION,
+                    pending_receive(record)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
-        for (id, (job, media)) in receive_jobs
+        for (id, creation, (job, media)) in receive_jobs
             .into_iter()
-            .filter(|(_, (job, _))| job.group_id == state.group_id)
+            .filter(|(_, _, (job, _))| job.group_id == state.group_id)
         {
             if let Some(body) = &job.body {
                 if !group.terminated
@@ -760,7 +785,13 @@ impl MessageStore {
                         &job.raw_envelope.0,
                     )?;
                 }
-            } else {
+            } else if !(creation
+                && !group.terminated
+                && group.member(&own, 0)
+                && group.members.iter().any(|member| {
+                    member.name == job.sender && member.administrator && member.joined_revision == 0
+                }))
+            {
                 s.retain_unknown(
                     "unsupported-group".into(),
                     job.timestamp,
@@ -888,7 +919,7 @@ impl MessageStore {
         let mut withheld = Vec::new();
         for record in &s.deferred {
             match record._source.as_str() {
-                RECEIVE | RECEIVE_MEDIA => {
+                RECEIVE | RECEIVE_MEDIA | RECEIVE_CREATION => {
                     let (job, _) = pending_receive(record)?;
                     if job.group_id == *id {
                         withheld.push((job.timestamp, SecretBytes(job.raw_envelope.0.clone())));
@@ -1085,13 +1116,27 @@ impl MessageStore {
                         .iter()
                         .any(|job| job.message == Some(row.id) && retryable_group_job(job, &group))
             })
-            .ok_or(Error::State)?
-            .id;
+            .map(|row| row.id);
+        // Initial group updates are control messages without visible timeline
+        // rows. Recover those first when an ordinary message is not waiting.
+        let update_stamp = if message.is_none() {
+            Some(
+                s.outbox
+                    .iter()
+                    .rev()
+                    .find(|job| job.message.is_none() && retryable_group_job(job, &group))
+                    .ok_or(Error::State)?
+                    .timestamp,
+            )
+        } else {
+            None
+        };
         let jobs = s
             .outbox
             .iter()
             .filter(|job| {
-                job.message == Some(message)
+                job.message == message
+                    && (message.is_some() || update_stamp == Some(job.timestamp))
                     && matches!(job.kind, QueueKind::GroupText | QueueKind::MediaUpload)
                     && matches!(
                         job.state,
@@ -1123,6 +1168,19 @@ impl MessageStore {
 
     pub fn group_conversations(&self) -> Result<Vec<GroupConversationView>> {
         let (_, s) = self.load()?;
+        self.group_conversations_in(&s)
+    }
+
+    /// Build both group projections from the same protected journal read.
+    pub fn group_conversations_with_creation(
+        &self,
+    ) -> Result<(Vec<GroupConversationView>, Vec<u64>, bool)> {
+        let (_, s) = self.load()?;
+        let (candidates, pending) = self.group_creation_info_in(&s)?;
+        Ok((self.group_conversations_in(&s)?, candidates, pending))
+    }
+
+    fn group_conversations_in(&self, s: &Journal) -> Result<Vec<GroupConversationView>> {
         let own = self.account.aci.service_id_string();
         let mut output = Vec::new();
         for record in s.deferred.iter().filter(|record| record._source == STATE) {
@@ -1160,10 +1218,9 @@ impl MessageStore {
                 })
                 .collect();
             let can_retry = group.allowed(&own)
-                && rows.iter().any(|row| {
-                    s.outbox
-                        .iter()
-                        .any(|q| q.message == Some(row.id) && retryable_group_job(q, &group))
+                && s.outbox.iter().any(|job| {
+                    (job.message.is_none() || rows.iter().any(|row| job.message == Some(row.id)))
+                        && retryable_group_job(job, &group)
                 });
             output.push(GroupConversationView {
                 id: record._id,

@@ -1,4 +1,4 @@
-//! Read-only, authenticated Signal GroupV2 snapshot retrieval. Membership is
+//! Authenticated Signal GroupV2 snapshot retrieval and creation. Membership is
 //! decrypted from the group service, never inferred from message recipients.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -12,11 +12,30 @@ use zkgroup::{
     ServerPublicParams,
     auth::{AuthCredentialWithPni, AuthCredentialWithPniResponse},
     groups::{GroupMasterKey, GroupSecretParams, UuidCiphertext},
+    profiles::{ExpiringProfileKeyCredential, ProfileKey},
 };
 
 const DAY_SECONDS: u64 = 86_400;
 const MAX_GROUP_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_MEMBERS: usize = 1000;
+
+/// Bound an explicitly selected group to an affordable initial fanout.
+pub const MAX_CREATE_MEMBERS: usize = 16;
+pub const MAX_CREATE_TITLE_BYTES: usize = 64;
+
+/// Profile keys learned from authenticated direct messages; no arbitrary
+/// service identity is accepted as an eligible full member by the caller.
+pub struct GroupCreateMember {
+    pub service_id: ServiceId,
+    pub profile_key: Zeroizing<[u8; 32]>,
+}
+
+/// Read-only profile credentials, authentication and group encryption have
+/// succeeded. The caller must persist its attempted marker before submitting.
+pub struct PreparedGroupCreation {
+    body: Bytes,
+    headers: HeaderMap,
+}
 
 #[derive(Clone)]
 pub struct GroupMember {
@@ -34,6 +53,8 @@ pub struct GroupSnapshot {
     pub announcements_only: bool,
     pub terminated: bool,
     pub disappearing_seconds: u32,
+    /// Exact create defaults and the absence of any unselected pending members.
+    pub creation_policy_matches: bool,
 }
 
 impl Drop for GroupSnapshot {
@@ -56,14 +77,56 @@ struct Group {
     encrypted_title: Vec<u8>,
     #[prost(bytes, tag = "4")]
     encrypted_timer: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    access_control: Option<AccessControl>,
     #[prost(uint32, tag = "6")]
     revision: u32,
     #[prost(message, repeated, tag = "7")]
     members: Vec<Member>,
+    #[prost(bytes, repeated, tag = "8")]
+    pending_profile_keys: Vec<Vec<u8>>,
+    #[prost(bytes, repeated, tag = "9")]
+    pending_approvals: Vec<Vec<u8>>,
+    #[prost(bytes, tag = "10")]
+    invite_link_password: Vec<u8>,
+    #[prost(bytes, repeated, tag = "13")]
+    banned_members: Vec<Vec<u8>>,
     #[prost(bool, tag = "12")]
     announcements_only: bool,
     #[prost(bool, tag = "14")]
     terminated: bool,
+}
+
+#[derive(Message)]
+struct CreateGroup {
+    #[prost(bytes, tag = "1")]
+    public_key: Vec<u8>,
+    #[prost(bytes, tag = "2")]
+    encrypted_title: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    access_control: Option<AccessControl>,
+    #[prost(message, repeated, tag = "7")]
+    members: Vec<CreateMember>,
+}
+
+#[derive(Message)]
+struct AccessControl {
+    #[prost(int32, tag = "1")]
+    attributes: i32,
+    #[prost(int32, tag = "2")]
+    members: i32,
+    #[prost(int32, tag = "3")]
+    add_from_invite_link: i32,
+    #[prost(int32, tag = "4")]
+    member_label: i32,
+}
+
+#[derive(Message)]
+struct CreateMember {
+    #[prost(int32, tag = "2")]
+    role: i32,
+    #[prost(bytes, tag = "4")]
+    presentation: Vec<u8>,
 }
 
 #[derive(Message)]
@@ -250,6 +313,16 @@ fn decode_snapshot(master_key: &[u8; 32], body: &[u8]) -> Result<GroupSnapshot> 
         announcements_only: group.announcements_only,
         terminated: group.terminated,
         disappearing_seconds,
+        creation_policy_matches: group.pending_profile_keys.is_empty()
+            && group.pending_approvals.is_empty()
+            && group.invite_link_password.is_empty()
+            && group.banned_members.is_empty()
+            && group.access_control.as_ref().is_some_and(|control| {
+                control.attributes == 2
+                    && control.members == 2
+                    && control.add_from_invite_link == 4
+                    && control.member_label == 2
+            }),
     })
 }
 
@@ -271,14 +344,78 @@ fn group_http_error(status: StatusCode) -> MessagingError {
     }
 }
 
+fn creation_body(
+    master_key: &[u8; 32],
+    title: &str,
+    own: Aci,
+    credentials: &[ExpiringProfileKeyCredential],
+    params: &ServerPublicParams,
+) -> Result<Bytes> {
+    if title.trim().is_empty()
+        || title.len() > MAX_CREATE_TITLE_BYTES
+        || title.chars().any(char::is_control)
+        || master_key.iter().all(|byte| *byte == 0)
+        || !(2..=MAX_CREATE_MEMBERS).contains(&credentials.len())
+    {
+        return Err(MessagingError::InvalidInput);
+    }
+    let mut ids = HashSet::new();
+    if credentials
+        .iter()
+        .any(|credential| !ids.insert(credential.aci()))
+        || !ids.contains(&own)
+    {
+        return Err(MessagingError::InvalidInput);
+    }
+    let secret = group_params(master_key);
+    let plain = Zeroizing::new(
+        Attribute {
+            value: Some(AttributeValue::Title(title.to_owned())),
+        }
+        .encode_to_vec(),
+    );
+    let mut randomness = [0u8; 32];
+    rand::rng().fill_bytes(&mut randomness);
+    let encrypted_title = secret.encrypt_blob_with_padding(randomness, &plain, 16);
+    let members = credentials
+        .iter()
+        .map(|credential| {
+            rand::rng().fill_bytes(&mut randomness);
+            let presentation = params.create_expiring_profile_key_credential_presentation(
+                randomness,
+                secret,
+                *credential,
+            );
+            CreateMember {
+                role: if credential.aci() == own { 2 } else { 1 },
+                presentation: zkgroup::serialize(&presentation),
+            }
+        })
+        .collect();
+    // Revision zero, no avatar, timers, invite link, announcements or pending
+    // members. Preserve the official Desktop defaults for these access roles.
+    Ok(Bytes::from(
+        CreateGroup {
+            public_key: zkgroup::serialize(&secret.get_public_params()),
+            encrypted_title,
+            access_control: Some(AccessControl {
+                attributes: 2,
+                members: 2,
+                add_from_invite_link: 4,
+                member_label: 2,
+            }),
+            members,
+        }
+        .encode_to_vec(),
+    ))
+}
+
 impl MessagingConnection {
-    /// Fetch current membership with a day-bound zkgroup credential from the
-    /// authenticated chat connection and a fixed pinned storage origin.
-    pub async fn fetch_group_state(
+    async fn group_auth_headers(
         &self,
         master_key: &[u8; 32],
         account_pni: Option<&str>,
-    ) -> Result<GroupSnapshot> {
+    ) -> Result<HeaderMap> {
         self.ready()?;
         let pni = account_pni
             .and_then(Pni::parse_from_service_id_string)
@@ -329,6 +466,16 @@ impl MessagingConnection {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/x-protobuf"),
         );
+        Ok(headers)
+    }
+
+    async fn group_storage(
+        &self,
+        method: Method,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<(StatusCode, Bytes)> {
+        let mutating = method == Method::PUT;
         let host = match self.environment {
             Environment::Production => "storage.signal.org",
             Environment::Staging => "storage-staging.signal.org",
@@ -341,17 +488,129 @@ impl MessagingConnection {
             REQUEST_TIMEOUT,
             client.send_request_aggregate_response(
                 "/v2/groups".parse().expect("fixed group path"),
-                Method::GET,
+                method,
                 headers,
-                Bytes::new(),
+                body,
             ),
         )
         .await
-        .map_err(|_| MessagingError::Timeout)?
-        .map_err(|_| MessagingError::Network)?;
-        match parts.status.as_u16() {
+        .map_err(|_| {
+            if mutating {
+                MessagingError::Uncertain
+            } else {
+                MessagingError::Timeout
+            }
+        })?
+        .map_err(|_| {
+            if mutating {
+                MessagingError::Uncertain
+            } else {
+                MessagingError::Network
+            }
+        })?;
+        Ok((parts.status, body))
+    }
+
+    /// Fetch current membership from the fixed pinned storage origin.
+    pub async fn fetch_group_state(
+        &self,
+        master_key: &[u8; 32],
+        account_pni: Option<&str>,
+    ) -> Result<GroupSnapshot> {
+        let headers = self.group_auth_headers(master_key, account_pni).await?;
+        let (status, body) = self
+            .group_storage(Method::GET, headers, Bytes::new())
+            .await?;
+        match status.as_u16() {
             200 => decode_snapshot(master_key, &body),
-            _ => Err(group_http_error(parts.status)),
+            _ => Err(group_http_error(status)),
+        }
+    }
+
+    /// Retrieve real, expiring profile credentials via the pinned libsignal
+    /// anonymous RPC. This stage performs no group mutation.
+    pub async fn prepare_group_creation(
+        &self,
+        master_key: &[u8; 32],
+        account_pni: Option<&str>,
+        title: &str,
+        members: &[GroupCreateMember],
+    ) -> Result<PreparedGroupCreation> {
+        self.ready()?;
+        let mut ids = HashSet::new();
+        if !(2..=MAX_CREATE_MEMBERS).contains(&members.len())
+            || members.iter().any(|member| {
+                member.service_id.kind() != ServiceIdKind::Aci
+                    || member.service_id.raw_uuid().is_nil()
+                    || member.profile_key.iter().all(|byte| *byte == 0)
+                    || !ids.insert(member.service_id)
+            })
+            || !ids.contains(&ServiceId::Aci(self.own_aci))
+        {
+            return Err(MessagingError::InvalidInput);
+        }
+        let params = server_params(self.environment)?;
+        let connection = network::connect(
+            self.environment,
+            CHAT_WEBSOCKET_PATH,
+            Some(
+                UnauthenticatedChatHeaders {
+                    languages: LanguageList::default(),
+                }
+                .into(),
+            ),
+            Box::new(|_| {}),
+        )
+        .await
+        .map_err(link_error)?;
+        let result = async {
+            let anonymous = Unauth(
+                connection
+                    .shared_h2_connection()
+                    .ok_or(MessagingError::Unsupported)?,
+            );
+            let mut credentials = Vec::with_capacity(members.len());
+            let mut randomness = [0u8; 32];
+            for member in members {
+                let ServiceId::Aci(aci) = member.service_id else {
+                    return Err(MessagingError::InvalidInput);
+                };
+                rand::rng().fill_bytes(&mut randomness);
+                let context = params.create_profile_key_credential_request_context(
+                    randomness,
+                    aci,
+                    ProfileKey::create(*member.profile_key),
+                );
+                let credential = rpc(
+                    anonymous.get_profile_key_credential(context, &params),
+                    false,
+                    |_| MessagingError::Rejected,
+                )
+                .await?;
+                if credential.aci() != aci {
+                    return Err(MessagingError::Rejected);
+                }
+                credentials.push(credential);
+            }
+            creation_body(master_key, title, self.own_aci, &credentials, &params)
+        }
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), connection.disconnect()).await;
+        let body = result?;
+        let headers = self.group_auth_headers(master_key, account_pni).await?;
+        Ok(PreparedGroupCreation { body, headers })
+    }
+
+    /// Call only after the exact durable group intent is marked attempted.
+    /// The caller must follow with a fresh GET, including after uncertain PUT.
+    pub async fn submit_group_creation(&self, prepared: PreparedGroupCreation) -> Result<()> {
+        self.ready()?;
+        let (status, _) = self
+            .group_storage(Method::PUT, prepared.headers, prepared.body)
+            .await?;
+        match status.as_u16() {
+            200 | 201 => Ok(()),
+            _ => Err(group_http_error(status)),
         }
     }
 }
@@ -431,6 +690,98 @@ mod tests {
     }
 
     #[test]
+    fn creation_uses_real_profile_presentations_and_owner_only_admin() {
+        use zkgroup::profiles::AnyProfileKeyCredentialPresentation;
+        let server = ServerSecretParams::generate([41; 32]);
+        let params = server.get_public_params();
+        let day = 86_400 * 20_000;
+        let time = zkgroup::Timestamp::from_epoch_seconds(day);
+        let expiration = zkgroup::Timestamp::from_epoch_seconds(day + 2 * DAY_SECONDS);
+        let profile_credential = |id: u8| {
+            let key = ProfileKey::create([id + 31; 32]);
+            let context =
+                params.create_profile_key_credential_request_context([id + 41; 32], aci(id), key);
+            let response = server
+                .issue_expiring_profile_key_credential(
+                    [id + 51; 32],
+                    &context.get_request(),
+                    aci(id),
+                    key.get_commitment(aci(id)),
+                    expiration,
+                )
+                .unwrap();
+            params
+                .receive_expiring_profile_key_credential(&context, &response, time)
+                .unwrap()
+        };
+        let own = profile_credential(2);
+        let peer = profile_credential(3);
+        let group_key = [4; 32];
+        let group = group_params(&group_key);
+        let body =
+            creation_body(&group_key, "Fixture group", aci(2), &[own, peer], &params).unwrap();
+        let proto = CreateGroup::decode(body.as_ref()).unwrap();
+        assert_eq!(
+            proto.public_key,
+            zkgroup::serialize(&group.get_public_params())
+        );
+        assert!(
+            matches!(attribute(&group, &proto.encrypted_title).unwrap().value,
+            Some(AttributeValue::Title(name)) if name == "Fixture group")
+        );
+        let access = proto.access_control.unwrap();
+        assert_eq!(
+            (
+                access.attributes,
+                access.members,
+                access.add_from_invite_link,
+                access.member_label
+            ),
+            (2, 2, 4, 2)
+        );
+        assert_eq!(proto.members.len(), 2);
+        for (member, id) in proto.members.iter().zip([2, 3]) {
+            let presentation =
+                AnyProfileKeyCredentialPresentation::new(&member.presentation).unwrap();
+            server
+                .verify_profile_key_credential_presentation(
+                    group.get_public_params(),
+                    &presentation,
+                    time,
+                )
+                .unwrap();
+            assert_eq!(
+                group
+                    .decrypt_service_id(presentation.get_uuid_ciphertext())
+                    .unwrap(),
+                ServiceId::Aci(aci(id))
+            );
+            assert_eq!(member.role, if id == 2 { 2 } else { 1 });
+            assert!(
+                server
+                    .verify_profile_key_credential_presentation(
+                        group_params(&[5; 32]).get_public_params(),
+                        &presentation,
+                        time
+                    )
+                    .is_err()
+            );
+            assert!(
+                server
+                    .verify_profile_key_credential_presentation(
+                        group.get_public_params(),
+                        &presentation,
+                        expiration
+                    )
+                    .is_err()
+            );
+        }
+        assert!(creation_body(&group_key, "Fixture group", aci(2), &[own, own], &params).is_err());
+        assert!(creation_body(&group_key, "Fixture group", aci(9), &[own, peer], &params).is_err());
+        assert!(creation_body(&group_key, "\n", aci(2), &[own, peer], &params).is_err());
+    }
+
+    #[test]
     fn encrypted_group_response_checks_every_member_and_attribute() {
         let key = [8; 32];
         let secret = group_params(&key);
@@ -455,12 +806,24 @@ mod tests {
             members: vec![member(2, 2), member(3, 1)],
             announcements_only: false,
             terminated: false,
+            ..Default::default()
         };
         let bytes = GroupResponse { group: Some(group) }.encode_to_vec();
         let snapshot = decode_snapshot(&key, &bytes).unwrap();
         assert_eq!(snapshot.group_id, secret.get_group_identifier());
         assert_eq!(snapshot.title, "Synthetic group");
         assert_eq!(snapshot.members.len(), 2);
+        assert!(!snapshot.creation_policy_matches);
+        let mut exact = GroupResponse::decode(bytes.as_slice()).unwrap();
+        exact.group.as_mut().unwrap().access_control = Some(AccessControl {
+            attributes: 2, members: 2, add_from_invite_link: 4, member_label: 2,
+        });
+        assert!(decode_snapshot(&key, &exact.encode_to_vec()).unwrap().creation_policy_matches);
+        exact.group.as_mut().unwrap().pending_profile_keys.push(vec![1]);
+        assert!(!decode_snapshot(&key, &exact.encode_to_vec()).unwrap().creation_policy_matches);
+        exact.group.as_mut().unwrap().pending_profile_keys.clear();
+        exact.group.as_mut().unwrap().access_control.as_mut().unwrap().add_from_invite_link = 1;
+        assert!(!decode_snapshot(&key, &exact.encode_to_vec()).unwrap().creation_policy_matches);
         assert!(
             snapshot
                 .members
