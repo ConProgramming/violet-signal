@@ -22,6 +22,10 @@ def remaps(cargo_home, output):
         if path.exists():
             resolved = path.resolve()
             pairs.extend([(path, f"/__src/{name}"), (resolved, f"/__src/{name}")])
+            if name == "violet-sdk":
+                # The pinned SDK includes a shared parser from the OS target tree.
+                targets = resolved.parents[2] / "targets"
+                pairs.append((targets, "/__src/violet-sdk-targets"))
     # Specific paths follow their broad ancestors.
     return sorted(set(pairs), key=lambda pair: len(str(pair[0])))
 

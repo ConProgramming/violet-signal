@@ -1135,6 +1135,17 @@ mod tests {
         let mut pixels = vec![0; violet::W * violet::H];
         let mut tap = |chat: &mut ChatController<ProductionEngine>, id: &str, t: u64| {
             chat.render_pixels(&mut pixels).unwrap();
+            if id == "signal.control.create-group"
+                && std::env::var_os("VIOLET_CHAT_PROOF_DIR").is_some()
+            {
+                // Capture after Rune's navigation and selection animations settle.
+                for _ in 0..3 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    chat.tick();
+                    chat.render_pixels(&mut pixels).unwrap();
+                }
+                capture_fixture(&pixels, "rune-group-create.ppm");
+            }
             let tree: serde_json::Value = serde_json::from_str(&chat.semantic_json()).unwrap();
             let item = tree["elements"]
                 .as_array()

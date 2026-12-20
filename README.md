@@ -39,8 +39,10 @@ receipts use the existing Violet app and encrypted Storage interfaces.
   work described in [UPGRADE.md](UPGRADE.md).
 - Existing GroupV2 conversations are discovered from authenticated incoming
   messages. Current membership and per-member delivery for text and files
-  use the group transport described in [GROUPS.md](GROUPS.md). Group creation,
-  voice/video playback and full historical archive fidelity remain separate work.
+  use the group transport described in [GROUPS.md](GROUPS.md). The inbox's
+  **New → New group** flow supports explicit full-member creation from eligible
+  contacts. Live service creation awaits an authorized account trial.
+  Voice/video playback and full historical archive fidelity remain separate work.
 
 To link a fresh authorized installation, choose **Link this device**, grant
 network access as requested, and scan the one-time code from Signal's Linked

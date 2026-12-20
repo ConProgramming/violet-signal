@@ -58,9 +58,28 @@ revisions. Pending invitees and banned members are never send destinations.
   projection. The current trusted background capability is a separate
   integration.
 
+## Creating a group
+
+From the inbox, choose **New → New group**, name the group (up to 64 UTF-8
+bytes), select one to fifteen eligible contacts, and explicitly choose
+**Create group**. Eligible contacts have an authenticated direct message with
+a usable profile key in the encrypted journal. The creator is added as an
+administrator alongside the selected full members. The app verifies current
+profile credentials before contacting the group service.
+
+The initial roster, title, group key and mutation marker are protected in the
+existing encrypted journal. Once a mutation may have reached the service, the
+app only verifies that same group via GET. Inbox Refresh resumes verification
+without issuing a duplicate creation request. A matching authenticated initial
+group state is required before the conversation and member update jobs are
+committed. Synthetic cryptographic, transport, recovery and Rune interaction
+tests cover this flow; real service creation and cross-client delivery await an
+authorized account check.
+
 The current implementation supports text and regular authenticated media in
-existing groups discovered through authenticated inbound content. Group
-creation, invite/join workflows, membership changes initiated by this client,
+existing groups discovered through authenticated inbound content, and creation
+of full-member groups. Pending invitations, invite/join workflows, membership
+changes initiated by this client,
 historical group-state import, stories, group calls, disappearing-group
 handling, termination deletion semantics and the outbound sender-key
 optimization remain separate features. Unsupported event types are retained

@@ -743,7 +743,7 @@ fn header(s: &ChatState) -> El {
             "New group".to_owned(),
             String::new(),
             Tap::Cancel,
-            control(
+            Some(control(
                 "signal.control.cancel",
                 if s.awaiting_navigation {
                     "Back"
@@ -756,7 +756,7 @@ fn header(s: &ChatState) -> El {
                 false,
                 true,
                 Tap::Cancel,
-            ),
+            )),
         ),
         Page::Thread(_) => (
             s.thread().map_or("Conversation".into(), |t| t.name.clone()),

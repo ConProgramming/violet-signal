@@ -16,7 +16,7 @@
     "credential_vault_commit": "3aa74ee38649fad51b110fe06511ebd0b5ed8f26",
     "semantic_sdk_pr": 315,
     "credential_vault_pr": 316,
-    "combined_review_commit": "c0d3717166498e97aba6c8c4789312cf2b8d6b71",
+    "combined_review_commit": "cec4f47a07553d1817d3e6ec9ba509f93a891936",
     "combined_sdk_tree": "a9ceeab79dfe84ec6b851c8b5a6805208343fcd8",
     "auxiliary_source": {
       "path": "targets/moto-g-pure/credential.rs",
