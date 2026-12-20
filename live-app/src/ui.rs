@@ -293,7 +293,7 @@ pub fn draw(
                 if crate::EXPERIMENTAL {
                     "Connect to your existing Signal account"
                 } else {
-                    "Connect for foreground direct text messaging"
+                    "Foreground direct text only"
                 },
             );
             st::figure(canvas, fonts, "Violet", "", 242.0);
