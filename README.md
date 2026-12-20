@@ -59,6 +59,22 @@ python3 tools/import-attachment.py /path/to/document.pdf \
   --support-dir /path/to/emulator-support
 ```
 
+For a connected Moto running VioletOS, the same importer can use Violet's
+existing owner-enabled USB data-transfer transport. List available devices
+and choose the actual handset port or location:
+
+```sh
+python3 /path/to/VioletOS/tools/locomo_usb_sync.py --list-devices
+python3 tools/import-attachment.py /path/to/document.pdf \
+  --violet-tools /path/to/VioletOS/tools \
+  --usb-device 0x04100000
+```
+
+Use the location reported for the intended handset. The phone must be
+unlocked with Developer USB access authorized by its owner. The importer
+requires exactly one matching handset and uses the same bounded file and
+digest-checked manifest as the emulator path.
+
 Open the intended direct chat, permitted existing GroupV2 chat, or Note to Self,
 select **+**, review the
 filename and size, add an optional caption, then tap **Send file** to authorize
@@ -87,10 +103,10 @@ subject to the existing Signal outbox policy. The sender's protected local
 media cache retains the file if space permits.
 
 The feature supports direct and permitted GroupV2 files through the explicit
-import flow, CDN3 upload forms, and download/open of supported received formats. It still
-requires a system file picker or file-association integration for native
-physical-device selection, live linked-device upload validation, and larger
-media/streaming support. Tests use synthetic recipients, a mocked CDN transport,
+host import flow, CDN3 upload forms, and download/open of supported received formats.
+Selecting existing files directly on the handset still requires a system file
+picker or file-association integration. Live linked-device upload validation and larger
+media/streaming support remain pending. Tests use synthetic recipients, a mocked CDN transport,
 and genuine libsignal recipient encryption, without transmitting user data.
 
 ## Source pins and build
