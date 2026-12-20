@@ -99,10 +99,12 @@ The optional background feature uses the existing Violet SDK system channel.
 See [BACKGROUND.md](BACKGROUND.md) for the OS dependency and exercise steps.
 
 The exact dependency revisions are in [DEPENDENCIES.json](DEPENDENCIES.json).
-Prepare clean checkouts of libsignal, Rune and a VioletOS repository
-containing the two pinned PR heads and reviewed local Rune adapter commit.
-The adapter commit is part of the current local review series; a distribution
-requires its source to be reachable alongside the other pinned dependencies.
+Prepare clean checkouts of libsignal and Rune and a local VioletOS repository
+containing the pinned combined SDK revision and the reviewed Rune adapter
+commit. The combined SDK includes the installer-authorized credential migration
+API. Both reviewed commits are part of the local review series; distributing
+the app requires their source to be reachable alongside the other pinned
+dependencies.
 From this repository, run the dependency
 setup tool with their paths:
 

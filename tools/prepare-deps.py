@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify source pins and materialize the exact combined Violet SDK."""
+"""Verify source pins and materialize the exact reviewed combined Violet SDK."""
 import argparse
 import hashlib
 import json
@@ -50,20 +50,16 @@ def file_tree(repo, ref, prefix):
 def sdk(repo):
     info = PINS["violet-sdk"]
     prefix = "apps/lib/violet"
-    base = file_tree(repo, info["base"], prefix)
-    semantic = file_tree(repo, info["semantic_sdk_commit"], prefix)
-    vault = file_tree(repo, info["credential_vault_commit"], prefix)
-    combined = dict(semantic)
-    # Overlay only the actual credential SDK diff from the same base.
-    for path in base.keys() | vault.keys():
-        if base.get(path) == vault.get(path):
-            continue
-        if base.get(path) != semantic.get(path):
-            raise ValueError(f"Overlapping SDK modification: {path}")
-        if path in vault:
-            combined[path] = vault[path]
-        else:
-            combined.pop(path, None)
+    review = info["combined_review_commit"]
+    # The local reviewed OS commit contains the combined semantic and vault
+    # SDK plus the installer-authorized credential migration API.
+    try:
+        actual_tree = git(repo, "rev-parse", f"{review}:{prefix}").decode().strip()
+    except subprocess.CalledProcessError as error:
+        raise ValueError("Supply a local VioletOS repository containing the pinned combined review commit") from error
+    if actual_tree != info["combined_sdk_tree"]:
+        raise ValueError("The combined review commit's SDK tree differs from the pin")
+    combined = file_tree(repo, review, prefix)
     dest = ROOT / "violet-sdk"
     if not dest.exists():
         dest.mkdir()
@@ -75,10 +71,12 @@ def sdk(repo):
     actual = {f.relative_to(dest) for f in dest.rglob("*") if f.is_file()}
     if actual != combined.keys():
         raise ValueError("SDK file inventory differs from the pinned combined tree")
-    for path, (_, oid) in combined.items():
+    for path, (mode, oid) in combined.items():
         b = (dest / path).read_bytes()
         if hashlib.sha1(f"blob {len(b)}\0".encode() + b).hexdigest() != oid:
             raise ValueError(f"SDK file differs from pinned tree: {path}")
+        if ((dest / path).stat().st_mode & 0o777) != int(mode[-3:], 8):
+            raise ValueError(f"SDK file mode differs from pinned tree: {path}")
     print(f"Verified {len(combined)} exact Violet SDK files")
 
 
@@ -126,7 +124,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--libsignal", type=Path, required=True)
     parser.add_argument("--rune", type=Path, required=True)
-    parser.add_argument("--violet-repository", type=Path, required=True)
+    parser.add_argument("--violet-repository", type=Path, required=True,
+                        help="Local VioletOS repository containing the reviewed combined SDK and Rune adapter commits")
     args = parser.parse_args()
     for name in ("libsignal", "rune"):
         repo = getattr(args, name)
