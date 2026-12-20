@@ -232,6 +232,38 @@ impl Drop for Projection {
     }
 }
 
+fn unnamed_aci_suffix(contact: &ContactView) -> Option<&str> {
+    let Some(target @ ServiceId::Aci(_)) = contact.target else {
+        return None;
+    };
+    let address = contact.address_hint.as_str();
+    if contact.name != address || target.service_id_string() != address {
+        return None;
+    }
+    address.get(address.len().checked_sub(8)?..)
+}
+
+fn contact_suffix_counts<'a>(
+    contacts: impl Iterator<Item = &'a ContactView>,
+) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for suffix in contacts.filter_map(unnamed_aci_suffix) {
+        *counts.entry(suffix).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn contact_display_name(contact: &ContactView, suffix_counts: &HashMap<&str, usize>) -> String {
+    let Some(suffix) = unnamed_aci_suffix(contact) else {
+        return contact.name.clone();
+    };
+    if suffix_counts.get(suffix).copied().unwrap_or(0) > 1 {
+        format!("Contact · {suffix} · #{}", contact.id)
+    } else {
+        format!("Contact · {suffix}")
+    }
+}
+
 pub struct ProductionEngine {
     store: SharedStore,
     projection: Projection,
@@ -521,16 +553,17 @@ impl ChatEngine for ProductionEngine {
         self.status
     }
     fn contacts(&self) -> Vec<Contact> {
-        let contacts = self
+        let recipients = self
             .projection
             .contacts
             .iter()
-            .filter(|contact| contact.target != Some(self.own_target))
-            .map(|contact| Contact {
-                id: contact.id,
-                name: contact.name.clone(),
-                address_hint: contact.address_hint.clone(),
-            });
+            .filter(|contact| contact.target != Some(self.own_target));
+        let suffix_counts = contact_suffix_counts(recipients.clone());
+        let contacts = recipients.map(|contact| Contact {
+            id: contact.id,
+            name: contact_display_name(contact, &suffix_counts),
+            address_hint: contact.address_hint.clone(),
+        });
         std::iter::once(Contact {
             id: SELF_CONTACT_ID,
             name: "Note to Self".into(),
@@ -1086,6 +1119,50 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_contact_labels_are_short_and_remain_distinct() {
+        let first = "11111111-2222-3333-4444-555555555555";
+        let second = "aaaaaaaa-2222-3333-4444-555555555555";
+        let mut contacts = vec![
+            ContactView {
+                id: 10,
+                target: Some(signal_live_messages::parse_recipient(first).unwrap()),
+                name: first.into(),
+                address_hint: first.into(),
+            },
+            ContactView {
+                id: 11,
+                target: Some(signal_live_messages::parse_recipient(second).unwrap()),
+                name: second.into(),
+                address_hint: second.into(),
+            },
+        ];
+        let single = contact_suffix_counts(contacts[..1].iter());
+        assert_eq!(
+            contact_display_name(&contacts[0], &single),
+            "Contact · 55555555"
+        );
+        let collisions = contact_suffix_counts(contacts.iter());
+        assert_eq!(
+            contact_display_name(&contacts[0], &collisions),
+            "Contact · 55555555 · #10"
+        );
+        assert_eq!(
+            contact_display_name(&contacts[1], &collisions),
+            "Contact · 55555555 · #11"
+        );
+        contacts[1].name = "Demo contact".into();
+        let counts = contact_suffix_counts(contacts.iter());
+        assert_eq!(
+            contact_display_name(&contacts[0], &counts),
+            "Contact · 55555555"
+        );
+        assert_eq!(
+            contact_display_name(&contacts[1], &counts),
+            "Demo contact"
+        );
+    }
+
+    #[test]
     fn rune_new_group_requires_explicit_confirmation_and_authenticated_contacts() {
         let root =
             std::env::temp_dir().join(format!("violet-group-create-{}", rand::random::<u64>()));
@@ -1105,6 +1182,9 @@ mod tests {
             .unwrap();
         let raw = fixture::envelope(&bob, &alice, &job, &encrypted[0], 0x48);
         rt.block_on(alice.receive(&raw, ts)).unwrap();
+        alice
+            .ensure_conversation(bob.own_aci(), Some("Alex (demo)"))
+            .unwrap();
         let mut engine = ProductionEngine {
             own_target: own,
             store: Arc::new(Mutex::new(alice)),
@@ -1123,6 +1203,9 @@ mod tests {
         engine.refresh_projection().unwrap();
         let candidates = engine.group_candidates();
         assert_eq!(candidates.len(), 1);
+        assert!(engine.contacts().iter().any(|contact| {
+            contact.id == candidates[0] && contact.name == "Alex (demo)"
+        }));
         assert!(
             engine
                 .dispatch(&Intent::CreateGroup {
@@ -1166,7 +1249,7 @@ mod tests {
         };
         tap(&mut chat, "signal.control.new", 100_000);
         tap(&mut chat, "signal.control.new-group", 200_000);
-        for ch in "Private group fixture title".chars() {
+        for ch in "Weekend plans (demo)".chars() {
             chat.input(Input::Text(ch));
         }
         chat.input(Input::Submit);
@@ -1202,7 +1285,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(!chat.semantic_json().contains("Private group fixture title"));
+        assert!(!chat.semantic_json().contains("Weekend plans (demo)"));
+        assert!(!chat.semantic_json().contains("Alex (demo)"));
         drop(chat);
         drop(bob);
         std::fs::remove_dir_all(root).unwrap();
