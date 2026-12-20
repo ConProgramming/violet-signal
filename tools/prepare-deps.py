@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify source pins and materialize the exact reviewed combined Violet SDK."""
+"""Verify public source pins and materialize the exact combined Violet SDK."""
 import argparse
 import hashlib
 import json
@@ -47,22 +47,50 @@ def file_tree(repo, ref, prefix):
     return items
 
 
+def tree_oid(files):
+    """Hash the combined Git tree using its pinned blob identities and modes."""
+    root = {}
+    for path, item in files.items():
+        branch = root
+        for component in path.parts[:-1]:
+            branch = branch.setdefault(component, {})
+        branch[path.name] = item
+
+    def digest(branch):
+        entries = bytearray()
+        for name, item in sorted(branch.items(), key=lambda entry: (
+            entry[0].encode() + (b"/" if isinstance(entry[1], dict) else b"")
+        )):
+            mode, oid = ("40000", digest(item)) if isinstance(item, dict) else item
+            entries.extend(mode.encode() + b" " + name.encode() + b"\0" + bytes.fromhex(oid))
+        return hashlib.sha1(f"tree {len(entries)}\0".encode() + entries).hexdigest()
+
+    return digest(root)
+
+
 def sdk(repo):
     info = PINS["violet-sdk"]
     prefix = "apps/lib/violet"
-    review = info["combined_review_commit"]
-    # The local reviewed OS commit contains the combined semantic and vault
-    # SDK plus the installer-authorized credential migration API.
-    try:
-        actual_tree = git(repo, "rev-parse", f"{review}:{prefix}").decode().strip()
-    except subprocess.CalledProcessError as error:
-        raise ValueError("Supply a local VioletOS repository containing the pinned combined review commit") from error
-    if actual_tree != info["combined_sdk_tree"]:
-        raise ValueError("The combined review commit's SDK tree differs from the pin")
-    combined = file_tree(repo, review, prefix)
+    base = file_tree(repo, info["base"], prefix)
+    semantic = file_tree(repo, info["semantic_sdk_commit"], prefix)
+    vault = file_tree(repo, info["credential_vault_commit"], prefix)
+    combined = dict(semantic)
+    # The two public PRs share a base. Overlay only the credential SDK changes
+    # and refuse an overlap rather than silently choosing source versions.
+    for path in base.keys() | vault.keys():
+        if base.get(path) == vault.get(path):
+            continue
+        if base.get(path) != semantic.get(path):
+            raise ValueError(f"Overlapping SDK modification: {path}")
+        if path in vault:
+            combined[path] = vault[path]
+        else:
+            combined.pop(path, None)
+    if tree_oid(combined) != info["combined_sdk_tree"]:
+        raise ValueError("The public SDK overlay differs from the pinned combined tree")
     auxiliary = info["auxiliary_source"]
     auxiliary_path = Path(auxiliary["path"])
-    auxiliary_oid = git(repo, "rev-parse", f"{review}:{auxiliary_path.as_posix()}").decode().strip()
+    auxiliary_oid = git(repo, "rev-parse", f"{info['base']}:{auxiliary_path.as_posix()}").decode().strip()
     if auxiliary_oid != auxiliary["blob"]:
         raise ValueError("The SDK's shared Wi-Fi credential source differs from the pin")
     dest = ROOT / "violet-sdk"
@@ -70,7 +98,7 @@ def sdk(repo):
         # wifi.rs includes the radio's shared credential parser relative to
         # the original OS source hierarchy. Materialize that exact slice and
         # link the SDK directory into the app rather than flattening it.
-        snapshot = ROOT / ".build" / ("violet-sdk-review-" + review[:12])
+        snapshot = ROOT / ".build" / ("violet-sdk-public-" + info["combined_sdk_tree"][:12])
         sdk_path = snapshot / prefix
         for path, (mode, oid) in combined.items():
             target = sdk_path / path
@@ -148,7 +176,7 @@ def main():
     parser.add_argument("--libsignal", type=Path, required=True)
     parser.add_argument("--rune", type=Path, required=True)
     parser.add_argument("--violet-repository", type=Path, required=True,
-                        help="Local VioletOS repository containing the reviewed combined SDK and Rune adapter commits")
+                        help="Local public VioletOS fork checkout containing the pinned PR and Rune adapter commits")
     args = parser.parse_args()
     for name in ("libsignal", "rune"):
         repo = getattr(args, name)

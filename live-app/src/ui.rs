@@ -77,6 +77,13 @@ fn buttons(view: &View) -> Vec<Button> {
         dark,
     };
     match view {
+        View::Ready | View::Error(_) if !crate::EXPERIMENTAL => vec![button(
+            Action::Start,
+            "signal.link.start",
+            "Link this device",
+            668.0,
+            true,
+        )],
         View::Ready | View::Error(_) => vec![
             button(
                 Action::StartHistory,
@@ -121,6 +128,13 @@ fn buttons(view: &View) -> Vec<Button> {
             Action::OpenChat,
             "signal.chat.open",
             "Open conversations",
+            668.0,
+            true,
+        )],
+        View::HistoryReady | View::HistoryError { .. } if !crate::EXPERIMENTAL => vec![button(
+            Action::SkipHistory,
+            "signal.history.skip",
+            "Continue without history",
             668.0,
             true,
         )],
@@ -276,7 +290,11 @@ pub fn draw(
                 canvas,
                 fonts,
                 "Link a device",
-                "Connect to your existing Signal account",
+                if crate::EXPERIMENTAL {
+                    "Connect to your existing Signal account"
+                } else {
+                    "Connect for foreground direct text messaging"
+                },
             );
             st::figure(canvas, fonts, "Violet", "", 242.0);
             centered(
@@ -468,6 +486,10 @@ pub fn draw(
                 372.0,
                 st::SOFT,
             );
+        }
+        View::HistoryReady | View::HistoryError { .. } if !crate::EXPERIMENTAL => {
+            status(canvas, fonts, "History import pending", "Unavailable in the direct text release");
+            centered(canvas, fonts, "Continue with your existing linked account.", 320.0, st::INK);
         }
         View::HistoryReady => {
             status(
@@ -765,7 +787,15 @@ mod tests {
                 .any(|element| element.id == "signal.link.confirm")
         );
         assert!(hit(&View::Confirm { history: false }, 360, 1250) == Some(Action::Confirm));
-        assert!(hit(&View::Ready, 360, 1250) == Some(Action::StartHistory));
+        if crate::EXPERIMENTAL {
+            assert!(hit(&View::Ready, 360, 1250) == Some(Action::StartHistory));
+        } else {
+            assert!(hit(&View::Ready, 360, 1250).is_none());
+            assert!(hit(&View::Ready, 360, 1390) == Some(Action::Start));
+            let pending = buttons(&View::HistoryReady);
+            assert_eq!(pending.len(), 1);
+            assert!(pending[0].action == Action::SkipHistory);
+        }
         assert!(buttons(&View::Linking).is_empty());
         assert!(buttons(&View::Hidden).is_empty());
     }

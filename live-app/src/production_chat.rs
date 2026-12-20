@@ -116,7 +116,7 @@ fn attachment_projection(view: &AttachmentView) -> Attachment {
 }
 fn empty_snapshot() -> Snapshot {
     Snapshot {
-        source: "Linked Signal device".into(),
+        source: if crate::EXPERIMENTAL { "Linked Signal device" } else { "Linked Signal · direct text" }.into(),
         conversations: Vec::new(),
         can_create_conversation: false,
     }
@@ -165,6 +165,7 @@ impl Projection {
             let retry = queued.iter().find(|job| {
                 job.target == conversation.target
                     && !job.group
+                    && (crate::EXPERIMENTAL || job.direct_text_compatible)
                     && job.message_id.is_some()
                     && matches!(
                         job.state,
@@ -332,9 +333,11 @@ impl ProductionEngine {
                 store
                     .ui_snapshot_with_attachments()
                     .map_err(|error| error.to_string())?,
-                store
-                    .group_conversations_with_creation()
-                    .map_err(|error| error.to_string())?,
+                if crate::EXPERIMENTAL {
+                    store.group_conversations_with_creation().map_err(|error| error.to_string())?
+                } else {
+                    (Vec::new(), Vec::new(), false)
+                },
             )
         };
         merge_history(
@@ -360,7 +363,11 @@ impl ProductionEngine {
         if self.history.is_some() {
             self.projection.snapshot.source = "Linked Signal · recent restored history".into();
         }
-        self.projection.attachments = attachments.iter().map(attachment_projection).collect();
+        self.projection.attachments = attachments.iter().map(|view| {
+            let mut item = attachment_projection(view);
+            if !crate::EXPERIMENTAL { item.state = AttachmentState::Unavailable; }
+            item
+        }).collect();
         self.projection.unsupported_groups = unsupported_groups;
         if self.preview.as_ref().is_some_and(|preview| {
             !self.projection.attachments.iter().any(|a| {
@@ -573,7 +580,7 @@ impl ChatEngine for ProductionEngine {
         .collect()
     }
     fn supports_group_creation(&self) -> bool {
-        true
+        crate::EXPERIMENTAL
     }
     fn group_candidates(&self) -> Vec<u64> {
         self.projection.group_candidates.clone()
@@ -588,6 +595,9 @@ impl ChatEngine for ProductionEngine {
         self.projection.attachments.clone()
     }
     fn attachment_conversations(&self) -> Vec<u64> {
+        if !crate::EXPERIMENTAL {
+            return Vec::new();
+        }
         self.projection
             .snapshot
             .conversations
@@ -646,6 +656,9 @@ impl ChatEngine for ProductionEngine {
                 return self.resolve(&address);
             }
             Intent::CreateGroup { title, contacts } => {
+                if !crate::EXPERIMENTAL {
+                    return Err("Group creation is unavailable in the direct text release.".into());
+                }
                 if self.status != BackendStatus::Ready || self.projection.group_creation_pending {
                     return Err("Messaging must be connected before creating a group.".into());
                 }
@@ -677,7 +690,9 @@ impl ChatEngine for ProductionEngine {
                     store.queue_contact_request(Timestamp::from_epoch_millis(now_ms()))
                 })?;
                 self.store_action(|store| store.request_group_refresh())?;
-                self.store_action(|store| store.retry_group_creation_verification())?;
+                if crate::EXPERIMENTAL {
+                    self.store_action(|store| store.retry_group_creation_verification())?;
+                }
                 if let Some(network) = &self.network {
                     if !network.command(Command::Refresh) {
                         return Err("Signal is busy. Try again.".into());
@@ -699,6 +714,9 @@ impl ChatEngine for ProductionEngine {
                 self.wake();
             }
             Intent::AttachImported { conversation } => {
+                if !crate::EXPERIMENTAL {
+                    return Err("File sending is unavailable in the direct text release.".into());
+                }
                 if !self.attachment_conversations().contains(conversation) {
                     return Err("Conversation cannot send attachments".into());
                 }
@@ -723,6 +741,9 @@ impl ChatEngine for ProductionEngine {
                 }
             }
             Intent::SendAttachment { conversation, text } => {
+                if !crate::EXPERIMENTAL {
+                    return Err("File sending is unavailable in the direct text release.".into());
+                }
                 if text.len() > MAX_TEXT_BYTES {
                     return Err("Caption is too large".into());
                 }
@@ -812,6 +833,9 @@ impl ChatEngine for ProductionEngine {
                 }
             }
             Intent::DiscardUpload { message, index } => {
+                if !crate::EXPERIMENTAL {
+                    return Err("File sending is unavailable in the direct text release.".into());
+                }
                 self.store_action(|store| {
                     store.discard_media_upload(AttachmentId {
                         message: *message,
@@ -822,6 +846,9 @@ impl ChatEngine for ProductionEngine {
                 self.wake();
             }
             Intent::DownloadAttachment { message, index } => {
+                if !crate::EXPERIMENTAL {
+                    return Err("Attachment downloads are unavailable in the direct text release.".into());
+                }
                 self.store_action(|store| {
                     store.request_attachment(AttachmentId {
                         message: *message,
@@ -832,6 +859,9 @@ impl ChatEngine for ProductionEngine {
                 self.refresh_projection()?;
             }
             Intent::OpenAttachment { message, index } => {
+                if !crate::EXPERIMENTAL {
+                    return Err("Attachments are unavailable in the direct text release.".into());
+                }
                 let data = self.store_action(|store| {
                     store.read_attachment(AttachmentId {
                         message: *message,
@@ -966,6 +996,7 @@ mod tests {
                 timestamp: Timestamp::from_epoch_millis(1),
                 kind: QueueKind::MediaUpload,
                 group: true,
+                direct_text_compatible: false,
                 state: StoredDelivery::Paused,
                 device_ids: Vec::new(),
                 required_devices: Vec::new(),
@@ -978,6 +1009,7 @@ mod tests {
                 timestamp: Timestamp::from_epoch_millis(1),
                 kind: QueueKind::Text,
                 group: false,
+                direct_text_compatible: true,
                 state: StoredDelivery::Uncertain,
                 device_ids: Vec::new(),
                 required_devices: Vec::new(),
@@ -1162,6 +1194,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn rune_new_group_requires_explicit_confirmation_and_authenticated_contacts() {
         let root =
@@ -1322,6 +1355,13 @@ mod tests {
             panic!("Expected an opened conversation");
         };
         assert_eq!(engine.max_text_bytes(), 2048);
+        if !crate::EXPERIMENTAL {
+            assert!(!engine.supports_group_creation());
+            assert!(engine.attachment_conversations().is_empty());
+            assert!(engine.dispatch(&Intent::AttachImported { conversation: id }).is_err());
+            assert!(engine.dispatch(&Intent::SendAttachment { conversation: id, text: String::new() }).is_err());
+            assert!(engine.dispatch(&Intent::CreateGroup { title: "Synthetic group".into(), contacts: vec![] }).is_err());
+        }
         assert!(
             engine
                 .dispatch(&Intent::Send {
@@ -1335,6 +1375,9 @@ mod tests {
         let mut pixels = vec![0; violet::W * violet::H];
         chat.render_pixels(&mut pixels).unwrap();
         let tree: serde_json::Value = serde_json::from_str(&chat.semantic_json()).unwrap();
+        if !crate::EXPERIMENTAL {
+            assert!(!tree["elements"].as_array().unwrap().iter().any(|element| element["id"] == "signal.control.attachfile"));
+        }
         let composer = tree["elements"]
             .as_array()
             .unwrap()
@@ -1399,16 +1442,19 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(feature = "experimental")]
     #[test]
     fn rune_file_selection_requires_explicit_send_and_keeps_semantics_private() {
         check_rune_file_selection(false);
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn rune_group_file_selection_queues_only_group_upload_and_keeps_semantics_private() {
         check_rune_file_selection(true);
     }
 
+    #[cfg(feature = "experimental")]
     fn check_rune_file_selection(group: bool) {
         let root = std::env::temp_dir().join(format!(
             "synthetic-signal-rune-file-{}",

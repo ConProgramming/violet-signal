@@ -49,9 +49,15 @@ impl Status {
 }
 
 pub fn status() -> Status {
+    if !crate::EXPERIMENTAL {
+        return Status::Unsupported;
+    }
     Status::parse(&violet::sys("background-session status"))
 }
 pub fn request() -> Status {
+    if !crate::EXPERIMENTAL {
+        return Status::Unsupported;
+    }
     // The locked scope has its own trusted prompt. Older runtimes can only
     // grant the original awake/unlocked scope and must say so explicitly.
     let locked_available =
@@ -98,5 +104,12 @@ mod tests {
     fn old_runtime_does_not_offer_an_unusable_control() {
         assert!(!Status::parse("error unknown command").available());
         assert!(Status::parse("inactive").available());
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    #[test]
+    fn direct_text_release_cannot_request_background_credentials() {
+        assert_eq!(status(), Status::Unsupported);
+        assert_eq!(request(), Status::Unsupported);
     }
 }

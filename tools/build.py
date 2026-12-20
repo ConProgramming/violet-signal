@@ -37,6 +37,7 @@ def main():
     p.add_argument("--target-dir", type=Path, required=True)
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--test", action="store_true")
+    p.add_argument("--experimental", action="store_true", help="Enable the unverified full-preview features")
     p.add_argument("--component", choices=("live-app", "live-messages", "rune-chat",
                                            "history-transfer", "live-link"), default="live-app")
     p.add_argument("--guest", action="store_true")
@@ -48,6 +49,8 @@ def main():
     p.add_argument("--libcxxabi", type=Path)
     p.add_argument("--libunwind", type=Path)
     args = p.parse_args()
+    if args.experimental and args.component != "live-app":
+        p.error("Experimental features apply to the live-app only")
     if args.guest and (args.test or args.component != "live-app" or
                        not all(getattr(args, name) for name in
                                ("violet_tools", "stock", "zig", "libcxx", "libcxxabi", "libunwind"))):
@@ -71,6 +74,8 @@ def main():
     cargo = [args.toolchain / "bin/cargo", "test" if args.test else "build",
              "--manifest-path", ROOT / args.component / "Cargo.toml",
              "--release", "--jobs", args.jobs, "--offline", "--locked"]
+    if args.experimental:
+        cargo += ["--features", "experimental"]
     if args.test:
         cargo += ["--", "--test-threads=1"]
     elif args.component == "live-app":

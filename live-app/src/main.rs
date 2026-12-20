@@ -9,6 +9,8 @@ mod ui;
 #[path = "../../store-lab/src/vault.rs"]
 mod vault;
 
+pub(crate) const EXPERIMENTAL: bool = cfg!(feature = "experimental");
+
 use account_store::{AccountStore, Status};
 use background_session::Status as BackgroundStatus;
 use production_chat::ProductionEngine;
@@ -678,9 +680,10 @@ impl App {
     fn action(&mut self, action: Action) {
         match action {
             Action::Start => self.start(Intent::Link),
-            Action::StartHistory => self.start(Intent::LinkHistory),
-            Action::RestoreHistory => self.start(Intent::Restore { restart: false }),
-            Action::RestartHistory => self.start(Intent::Restore { restart: true }),
+            Action::StartHistory if EXPERIMENTAL => self.start(Intent::LinkHistory),
+            Action::RestoreHistory if EXPERIMENTAL => self.start(Intent::Restore { restart: false }),
+            Action::RestartHistory if EXPERIMENTAL => self.start(Intent::Restore { restart: true }),
+            Action::StartHistory | Action::RestoreHistory | Action::RestartHistory => {},
             Action::SkipHistory => {
                 if self.worker.is_none() && self.retiring.is_none() && self.foreground {
                     match history_worker::skip() {

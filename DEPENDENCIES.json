@@ -10,27 +10,29 @@
     "directory": "rune"
   },
   "violet-sdk": {
-    "url": "https://github.com/Immortal-Protocols/VioletOS.git",
+    "url": "https://github.com/ConProgramming/VioletOS.git",
     "base": "6b9dc147ae1dbc38a981b948cf8d5d7c9706ea23",
     "semantic_sdk_commit": "8c3f69a4a9dd8fa37f29a70f0c932d1fa64d5ffa",
     "credential_vault_commit": "3aa74ee38649fad51b110fe06511ebd0b5ed8f26",
     "semantic_sdk_pr": 315,
     "credential_vault_pr": 316,
-    "combined_review_commit": "cec4f47a07553d1817d3e6ec9ba509f93a891936",
-    "combined_sdk_tree": "a9ceeab79dfe84ec6b851c8b5a6805208343fcd8",
+    "semantic_sdk_ref": "refs/heads/codex/semantic-sdk",
+    "credential_vault_ref": "refs/heads/codex/app-credential-vault",
+    "combined_sdk_tree": "dd874ab60c583d9df4e8e0ed16712ff7d27a1c33",
     "auxiliary_source": {
       "path": "targets/moto-g-pure/credential.rs",
       "blob": "e60048306fab5c6905646e4083fc3129065aa34b"
     },
-    "stage": "local-review",
+    "stage": "public-pr-preview",
     "directory": "violet-sdk"
   },
   "violet-rune": {
-    "url": "https://github.com/Immortal-Protocols/VioletOS.git",
+    "url": "https://github.com/ConProgramming/VioletOS.git",
     "commit": "d4fd8041e0eb5d69395061ce3206033289182dd2",
+    "ref": "refs/heads/codex/rune-sdk-adapter",
     "path": "apps/lib/violet-rune",
     "directory": "violet-rune",
-    "stage": "local-review"
+    "stage": "public-pr-preview"
   },
   "rust": "1.99.1",
   "zig": "0.15.2",

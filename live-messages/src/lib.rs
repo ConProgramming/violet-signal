@@ -396,6 +396,9 @@ pub struct OutboxItem {
     pub kind: QueueKind,
     /// GroupText and group MediaUpload entries must never route to direct UI retry.
     pub group: bool,
+    /// This item requires only the direct-text protocol, including its
+    /// ordinary contact/receipt/sent-device synchronization.
+    pub direct_text_compatible: bool,
     pub state: Delivery,
     pub device_ids: Vec<DeviceId>,
     pub required_devices: Vec<DeviceId>,
@@ -415,6 +418,27 @@ struct Queued {
     message: Option<u64>,
 }
 impl Queued {
+    fn direct_text_compatible(&self) -> bool {
+        if self.kind == QueueKind::Receipt {
+            return true;
+        }
+        if !matches!(self.kind, QueueKind::Text | QueueKind::Sync) {
+            return false;
+        }
+        let Some(content) = wire::unpad(&self.payload.0)
+            .and_then(|bytes| wire::Content::decode(bytes).ok()) else {
+            return false;
+        };
+        let direct = |data: &wire::DataMessage| data.group.is_none() && data.attachments.is_empty();
+        match self.kind {
+            QueueKind::Text => content.data.as_ref().is_some_and(direct),
+            QueueKind::Sync => content.sync.as_ref().is_some_and(|sync| {
+                sync.sent.as_ref().and_then(|sent| sent.message.as_ref()).is_none_or(direct)
+            }),
+            _ => false,
+        }
+    }
+
     /// Signal clients mark the initial contact request urgent so the primary
     /// wakes promptly. Ordinary sent/read sync and delivery receipts are not.
     fn urgent(&self) -> Result<bool> {
@@ -439,6 +463,7 @@ impl Queued {
             timestamp: Timestamp::from_epoch_millis(self.timestamp),
             kind: self.kind,
             group: self.kind == QueueKind::GroupText || groups::is_group_upload(self)?,
+            direct_text_compatible: self.direct_text_compatible(),
             state: self.state,
             device_ids: self
                 .devices
@@ -751,25 +776,12 @@ pub struct MessageStore {
 impl MessageStore {
     #[cfg(feature = "linked-account")]
     pub fn open(account: &signal_live_link::LinkedAccount) -> Result<Self> {
-        let root = Path::new("/data");
-        let paths = Paths::at(root);
-        let store = Self::open_wrapped(
-            root,
+        Self::open_wrapped(
+            Path::new("/data"),
             AccountSeed::from_linked(account)?,
             |key| violet::credential_vault::wrap(SLOT, key),
-            |wrapper| violet::credential_vault::unwrap_or_migrate(SLOT, wrapper, |replacement| {
-                install_wrap(&paths, replacement).map_err(io::Error::other)
-            }),
-        )?;
-        // Retire the prior binding only after the replacement key wrapper and
-        // its directory are durable, including after an interrupted upgrade.
-        if let Ok(Some(wrapper)) = read_wrap(&paths.wrapper) {
-            if File::open(&paths.wrapper).and_then(|file| file.sync_all()).is_ok()
-                && File::open(root).and_then(|dir| dir.sync_all()).is_ok() {
-                let _ = violet::credential_vault::acknowledge_migration(SLOT, &wrapper);
-            }
-        }
-        Ok(store)
+            |wrapper| violet::credential_vault::unwrap(SLOT, wrapper),
+        )
     }
     fn open_wrapped(
         root: &Path,
@@ -1051,6 +1063,14 @@ impl MessageStore {
                 q.kind != QueueKind::MediaUpload
                     && matches!(q.state, Delivery::Pending | Delivery::Ready)
             })
+            .map(Queued::view)
+            .transpose()
+    }
+    /// Select direct-text work without changing a retained experimental job
+    /// or blocking later text behind a queued group or attachment.
+    pub fn next_direct_queued(&self) -> Result<Option<OutboxItem>> {
+        self.load()?.1.outbox.iter()
+            .find(|q| matches!(q.state, Delivery::Pending | Delivery::Ready) && q.direct_text_compatible())
             .map(Queued::view)
             .transpose()
     }

@@ -355,6 +355,9 @@ async fn process_next_work(
     if send_next(connection, account, store, events).await? {
         return Ok(true);
     }
+    if !crate::EXPERIMENTAL {
+        return Ok(false);
+    }
     if upload_next_attachment(connection, account, store, events).await? {
         return Ok(true);
     }
@@ -679,7 +682,11 @@ async fn send_next(
     store: &SharedStore,
     events: &mpsc::Sender<Event>,
 ) -> WorkResult<bool> {
-    let Some(job) = store.lock().map_err(|_| WorkError::Store)?.next_queued()? else {
+    let next = {
+        let store = store.lock().map_err(|_| WorkError::Store)?;
+        if crate::EXPERIMENTAL { store.next_queued()? } else { store.next_direct_queued()? }
+    };
+    let Some(job) = next else {
         return Ok(false);
     };
     if !authorize_group_send(connection, account, store, job.id, events).await? {

@@ -2112,6 +2112,36 @@ fn outbound_note_to_self_is_normal_sync_only_after_upload_ack() {
 }
 
 #[test]
+fn direct_text_selector_preserves_pending_uploaded_media_and_skips_it() {
+    let trust = KeyPair::generate(&mut rng().unwrap());
+    let fixture = Fixture::new(78, 2, None, trust.public_key, false);
+    let remote = Fixture::new(79, 3, None, trust.public_key, false);
+    let mut store = fixture.open();
+    let peer = remote.open().own_aci();
+    let mut media = Vec::new();
+    for target in [store.own_aci(), peer] {
+        let id = store.queue_attachment(target, "", "fixture.txt", "text/plain", b"synthetic", time(100)).unwrap();
+        assert_eq!(store.begin_media_upload().unwrap().unwrap().id, id);
+        store.finish_media_upload(id, 3, "fixture-object", time(110)).unwrap();
+        media.push(id);
+    }
+    assert!(store.next_direct_queued().unwrap().is_none());
+    let text = store.queue_text(peer, "Synthetic direct text", time(120)).unwrap();
+    let selected = store.next_direct_queued().unwrap().unwrap();
+    assert_eq!(selected.id, text);
+    assert!(selected.direct_text_compatible);
+    for id in &media {
+        let retained = store.outbox_item(*id).unwrap();
+        assert_eq!(retained.state, Delivery::Pending);
+        assert!(!retained.direct_text_compatible);
+    }
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(reopened.next_direct_queued().unwrap().unwrap().id, text);
+    assert_eq!(reopened.next_queued().unwrap().unwrap().id, media[0]);
+}
+
+#[test]
 fn outbound_upload_discard_is_only_available_before_acknowledged_pointer() {
     let trust = KeyPair::generate(&mut rng().unwrap());
     let fixture = Fixture::new(77, 2, None, trust.public_key, false);

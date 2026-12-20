@@ -1,12 +1,16 @@
 # Signal for Violet
 
-Native, independent Signal linked-device client for VioletOS. This source
-candidate provides the Rune inbox, contact lookup, foreground direct text
-messaging, durable encrypted outbox and inbound delivery/read state. It also
-supports receiving and opening authenticated direct and existing GroupV2
-media, long text, and privacy-padded encrypted file sending. A
-separate optional history link requests and restores supported direct-text
-history; it describes partial imports as partial.
+Native, independent Signal linked-device client for VioletOS. The default
+prerelease provides direct linking, the Rune inbox, contact lookup, foreground
+one-to-one text messaging, an encrypted durable outbox, and delivery/read state.
+The predecessor of this release linked successfully to production Signal and
+exchanged Note to Self text in both directions with the primary phone. Ordinary
+peer, group, media, background and Moto live trials remain separate checks.
+
+The default build offers direct linking without history and keeps experimental
+media, groups, history import and background messaging unavailable. Unsupported
+incoming content and previously queued experimental work remain protected in the
+same encrypted journal. The direct text limit is 2,048 UTF-8 bytes.
 
 The Signal protocol implementation is pinned upstream libsignal. The app
 does not synthesize contacts or message results for the linked-account path.
@@ -15,34 +19,26 @@ strict semantic allowlist excludes recipient fields, names, message contents,
 credentials and draft values. File inspection, message previews and network
 receipts use the existing Violet app and encrypted Storage interfaces.
 
-## Local installation scope
+## Installation scope
 
-- AArch64 Violet image with the app-bound credential vault and stable
-  semantic SDK from VioletOS drafts #316 and #315.
-- A fresh app installation using the native Store's bundled VBDL path and
-  the paired digest-bound `violet-install.json` descriptor.
-- On Violet runtimes with the authorized background-session feature, the
-  inbox offers **Background sync**. Approve Violet's trusted system sheet to
-  continue the existing connection, encrypted message sync and durable outbox
-  processing while behind another app. A content-free native notification
-  reports incoming activity.
-- A healthy session may renew its ten-minute watchdog within its approved
-  scope. Awake-only runtimes end the session on lock or screen-off. A runtime
-  supporting the separately approved locked scope may retain the warmed
-  transport through lock and screen-off while CPU and network execution
-  continue. Trusted overlays, memory pressure and authorization loss revoke
-  either scope. The app discards its Rune view when hidden and cannot open a
-  fresh vault while hidden or locked. Runtimes without background-session support use
-  foreground-only messaging. See [BACKGROUND.md](BACKGROUND.md) for the
-  scope and revocation details.
-- Normal in-place upgrades require trusted installer and credential migration
-  work described in [UPGRADE.md](UPGRADE.md).
-- Existing GroupV2 conversations are discovered from authenticated incoming
-  messages. Current membership and per-member delivery for text and files
-  use the group transport described in [GROUPS.md](GROUPS.md). The inbox's
-  **New → New group** flow supports explicit full-member creation from eligible
-  contacts. Live service creation awaits an authorized account trial.
-  Voice/video playback and full historical archive fidelity remain separate work.
+- Requires an AArch64 Violet developer image including the open credential
+  vault PR [#316](https://github.com/Immortal-Protocols/VioletOS/pull/316) and
+  semantic SDK PR [#315](https://github.com/Immortal-Protocols/VioletOS/pull/315).
+  Current stock images without the app-bound credential vault cannot safely
+  link this client. Physical Moto use remains unverified.
+- Use a **fresh, separate app installation**. The release includes a VBDL and
+  digest-bound `violet-install.json` with `fresh-install-only` policy. This
+  policy needs the reviewed Store installer guard to enforce it automatically.
+  For a developer Preview without that guard, use a new support profile and
+  the existing Violet Agent/VBDL installer. Never replace an installed linked
+  executable with another build. See [UPGRADE.md](UPGRADE.md).
+- Keep Signal open for live reception and sending. When hidden, the app clears
+  the private UI and closes its foreground messaging engine. The durable
+  encrypted outbox resumes when the account is opened again.
+
+A reproducible reviewed runtime-source recipe using the two public PRs is
+included with the release kit as `violet-mvp-os.patch`. The pinned SDK is
+materialized directly from those public refs, without a private OS commit.
 
 To link a fresh authorized installation, choose **Link this device**, grant
 network access as requested, and scan the one-time code from Signal's Linked
@@ -50,7 +46,19 @@ devices screen. Confirm on both devices. A failed or interrupted registration
 does not automatically retry an uncertain request; the app retains protected
 pending state with explicit recovery options.
 
-## Attachment import and send
+## Experimental features
+
+The optional `experimental` feature retains the group's development flows,
+attachment selection and delivery, partial history transfer, and authorized
+background scope for separate testing. Build with `tools/build.py --experimental`
+only for such testing. Live outbound media failed during the preceding
+controlled trial and has a separate corrective candidate. Group creation and
+locked/background service reception still await controlled verification.
+Existing group, attachment and history support is described in [GROUPS.md](GROUPS.md),
+[BACKGROUND.md](BACKGROUND.md), and the history-transfer component. The
+following attachment instructions apply only to experimental builds.
+
+### Attachment import and send
 
 Violet does not currently expose a native system document picker to this
 app. On an authorized emulator, stage one explicitly selected local file:
@@ -116,13 +124,24 @@ and genuine libsignal recipient encryption, without transmitting user data.
 The optional background feature uses the existing Violet SDK system channel.
 See [BACKGROUND.md](BACKGROUND.md) for the OS dependency and exercise steps.
 
-The exact dependency revisions are in [DEPENDENCIES.json](DEPENDENCIES.json).
-Prepare clean checkouts of libsignal and Rune and a local VioletOS repository
-containing the pinned combined SDK revision and the reviewed Rune adapter
-commit. The combined SDK includes the installer-authorized credential migration
-API. Both reviewed commits are part of the local review series; distributing
-the app requires their source to be reachable alongside the other pinned
-dependencies.
+The exact public dependency revisions and ref names are in
+[DEPENDENCIES.json](DEPENDENCIES.json). Prepare clean checkouts of the pinned
+libsignal and Rune commits, and fetch the three VioletOS fork refs:
+
+```sh
+git clone https://github.com/signalapp/libsignal.git
+git -C libsignal checkout --detach 8e12b1526f34313ca1d5a59dcea355e47caecde8
+git clone https://github.com/anomalyco/rune.git
+git -C rune checkout --detach aeb97cbef6b9739039a4cf810d470e254b9c757e
+git clone https://github.com/ConProgramming/VioletOS.git
+git -C VioletOS fetch origin refs/heads/codex/semantic-sdk refs/heads/codex/app-credential-vault refs/heads/codex/rune-sdk-adapter
+```
+
+The semantic, credential vault and Rune adapter commits are pinned public
+objects. The tool reconstructs the SDK from the semantic and vault PR changes
+against their common base and verifies its exact combined Git tree and shared
+credential parser. No unpublished migration API is required.
+
 From this repository, run the dependency
 setup tool with their paths:
 
@@ -135,8 +154,7 @@ python3 tools/prepare-deps.py \
 
 It rejects mismatched or modified tracked source and constructs the combined
 Violet SDK by overlaying only the actual credential-vault SDK changes onto
-the semantic SDK tree. The original local SDK's entire 69-file inventory and
-Git object hashes matched this reconstruction. Generated dependency links and
+the semantic SDK tree. The 69-file SDK inventory and shared Wi-Fi parser hashes match the pinned public overlay. Generated dependency links and
 SDK files are outside source control.
 
 The pinned build uses Rust 1.99.1, Zig 0.15.2 and the AArch64 musl target, plus
@@ -220,5 +238,7 @@ python3 tools/verify-install.py --violet-repo /path/to/VioletOS \
   --descriptor /path/to/staging/violet-install.json --rustc /path/to/rustc
 ```
 
-Any live linking, media use, physical-device validation or release approval
-is separate from the synthetic fixtures.
+The predecessor’s production link and two-way Note to Self test are documented
+separately. The default direct-text bundle still needs an exact-build live link
+and ordinary peer validation before a general release. Use separate fresh
+profiles for every development executable.
