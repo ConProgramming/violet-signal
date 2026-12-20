@@ -412,6 +412,25 @@ mod tests {
         .unwrap();
         assert_eq!(original.load().unwrap().unwrap().bytes(), b"synthetic linked");
         drop(original);
+        // Synthetic authorized rewrap: the wrapper file changes but the same
+        // data key and encrypted account journal survive a new executable.
+        let upgraded = AccountStore::open_with(Paths::at(&root),
+            |_| panic!("migration must not generate a replacement account key"),
+            |wrapper| {
+                assert_eq!(wrapper, &[b's'; WRAPPER_BYTES]);
+                install_wrapper(&paths, &[b't'; WRAPPER_BYTES])?;
+                Ok(**key.borrow())
+            },
+        ).unwrap();
+        assert_eq!(upgraded.load().unwrap().unwrap().bytes(), b"synthetic linked");
+        assert_eq!(fs::read(&paths.record).unwrap(), old_account);
+        drop(upgraded);
+        let reopened = AccountStore::open_with(Paths::at(&root),
+            |_| panic!("an interrupted acknowledgment must reuse the new wrapper"),
+            |wrapper| { assert_eq!(wrapper, &[b't'; WRAPPER_BYTES]); Ok(**key.borrow()) },
+        ).unwrap();
+        assert_eq!(reopened.load().unwrap().unwrap().bytes(), b"synthetic linked");
+        drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
 
