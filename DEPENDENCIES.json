@@ -18,6 +18,10 @@
     "credential_vault_pr": 316,
     "combined_review_commit": "c0d3717166498e97aba6c8c4789312cf2b8d6b71",
     "combined_sdk_tree": "a9ceeab79dfe84ec6b851c8b5a6805208343fcd8",
+    "auxiliary_source": {
+      "path": "targets/moto-g-pure/credential.rs",
+      "blob": "e60048306fab5c6905646e4083fc3129065aa34b"
+    },
     "stage": "local-review",
     "directory": "violet-sdk"
   },

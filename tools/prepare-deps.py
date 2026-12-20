@@ -60,14 +60,30 @@ def sdk(repo):
     if actual_tree != info["combined_sdk_tree"]:
         raise ValueError("The combined review commit's SDK tree differs from the pin")
     combined = file_tree(repo, review, prefix)
+    auxiliary = info["auxiliary_source"]
+    auxiliary_path = Path(auxiliary["path"])
+    auxiliary_oid = git(repo, "rev-parse", f"{review}:{auxiliary_path.as_posix()}").decode().strip()
+    if auxiliary_oid != auxiliary["blob"]:
+        raise ValueError("The SDK's shared Wi-Fi credential source differs from the pin")
     dest = ROOT / "violet-sdk"
     if not dest.exists():
-        dest.mkdir()
+        # wifi.rs includes the radio's shared credential parser relative to
+        # the original OS source hierarchy. Materialize that exact slice and
+        # link the SDK directory into the app rather than flattening it.
+        snapshot = ROOT / ".build" / ("violet-sdk-review-" + review[:12])
+        sdk_path = snapshot / prefix
         for path, (mode, oid) in combined.items():
-            target = dest / path
+            target = sdk_path / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(git(repo, "cat-file", "blob", oid))
-            target.chmod(int(mode[-3:], 8))
+            if not target.exists():
+                target.write_bytes(git(repo, "cat-file", "blob", oid))
+                target.chmod(int(mode[-3:], 8))
+        auxiliary_target = snapshot / auxiliary_path
+        auxiliary_target.parent.mkdir(parents=True, exist_ok=True)
+        if not auxiliary_target.exists():
+            auxiliary_target.write_bytes(git(repo, "cat-file", "blob", auxiliary_oid))
+            auxiliary_target.chmod(0o644)
+        link(dest, sdk_path)
     actual = {f.relative_to(dest) for f in dest.rglob("*") if f.is_file()}
     if actual != combined.keys():
         raise ValueError("SDK file inventory differs from the pinned combined tree")
@@ -77,7 +93,14 @@ def sdk(repo):
             raise ValueError(f"SDK file differs from pinned tree: {path}")
         if ((dest / path).stat().st_mode & 0o777) != int(mode[-3:], 8):
             raise ValueError(f"SDK file mode differs from pinned tree: {path}")
-    print(f"Verified {len(combined)} exact Violet SDK files")
+    resolved_sdk = dest.resolve()
+    if resolved_sdk.parts[-3:] != ("apps", "lib", "violet"):
+        raise ValueError("SDK source needs the original OS hierarchy for the shared credential parser")
+    auxiliary_target = resolved_sdk.parents[2] / auxiliary_path
+    data = auxiliary_target.read_bytes()
+    if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != auxiliary_oid:
+        raise ValueError("The SDK's shared Wi-Fi credential source differs from the pin")
+    print(f"Verified {len(combined)} exact Violet SDK files and its shared credential source")
 
 
 def adapter(repo):
