@@ -2130,6 +2130,12 @@ fn direct_text_selector_preserves_pending_uploaded_media_and_skips_it() {
     let selected = store.next_direct_queued().unwrap().unwrap();
     assert_eq!(selected.id, text);
     assert!(selected.direct_text_compatible);
+    let own_text = store.queue_text(store.own_aci(), "Synthetic Note to Self", time(121)).unwrap();
+    let sync = store.outbox_item(own_text).unwrap();
+    assert_eq!(sync.kind, QueueKind::Sync);
+    assert!(sync.direct_text_compatible);
+    let contact_sync = store.queue_contact_request(time(122)).unwrap();
+    assert!(store.outbox_item(contact_sync).unwrap().direct_text_compatible);
     for id in &media {
         let retained = store.outbox_item(*id).unwrap();
         assert_eq!(retained.state, Delivery::Pending);
