@@ -20,7 +20,7 @@ use model::{BackendUi, ChatEngine};
 use rune_core::color::Color;
 use rune_runtime::{Env, Runtime};
 use std::error::Error;
-use view::{BG, ChatState, H, W};
+use view::{ChatState, H, W, background_color};
 use violet::{
     Rect,
     faceplate::semantics::{UiElement, UiTreeSnapshot},
@@ -81,7 +81,7 @@ pub fn render(
     target: &mut [u8],
     dt: f64,
 ) -> Result<(), Box<dyn Error>> {
-    violet_rune::render_cpu(rt, target, dt, Color::srgb(BG)).map_err(Into::into)
+    violet_rune::render_cpu(rt, target, dt, Color::srgb(background_color())).map_err(Into::into)
 }
 /// Allowlist authored controls and local opaque message rows. Message bodies,
 /// names, recipient fields, draft values and account metadata never leave the UI.
