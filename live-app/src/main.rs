@@ -730,6 +730,7 @@ impl App {
                 }
             }
             (device::LIFECYCLE, device::FOCUS_GAINED) => {
+                violet::faceplate::refresh();
                 let previously_hidden = !self.foreground;
                 self.foreground = true;
                 if previously_hidden {
