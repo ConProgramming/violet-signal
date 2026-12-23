@@ -69,11 +69,24 @@ struct Button {
 }
 
 fn buttons(view: &View) -> Vec<Button> {
-    let button = |action, id, label, y, dark| Button {
+    let height = if st::on() { st::KEY_H } else { fp::look().key };
+    let side = if st::on() {
+        st::FOOT_SIDE
+    } else {
+        fp::tokens::layout::MARGIN
+    };
+    let bottom = 800.0 - st::FOOT_BOTTOM;
+    let gap = fp::look().settings.spacing("seam");
+    let button = |action, id, label, upper, dark| Button {
         action,
         id,
         label,
-        rect: st::rect(12.0, y, 336.0, 63.0),
+        rect: fp::bounds(
+            side,
+            bottom - height - if upper { height + gap } else { 0.0 },
+            360.0 - 2.0 * side,
+            height,
+        ),
         dark,
     };
     match view {
@@ -81,7 +94,7 @@ fn buttons(view: &View) -> Vec<Button> {
             Action::Start,
             "signal.link.start",
             "Link this device",
-            668.0,
+            false,
             true,
         )],
         View::Ready | View::Error(_) => vec![
@@ -89,14 +102,14 @@ fn buttons(view: &View) -> Vec<Button> {
                 Action::StartHistory,
                 "signal.link.history",
                 "Link with text history",
-                594.0,
+                true,
                 false,
             ),
             button(
                 Action::Start,
                 "signal.link.start",
                 "Link this device",
-                668.0,
+                false,
                 true,
             ),
         ],
@@ -104,7 +117,7 @@ fn buttons(view: &View) -> Vec<Button> {
             Action::Cancel,
             "signal.link.cancel",
             "Cancel",
-            668.0,
+            false,
             false,
         )],
         View::Confirm { .. } => vec![
@@ -112,30 +125,30 @@ fn buttons(view: &View) -> Vec<Button> {
                 Action::Confirm,
                 "signal.link.confirm",
                 "Link Violet",
-                594.0,
+                true,
                 true,
             ),
-            button(Action::Cancel, "signal.link.cancel", "Cancel", 668.0, false),
+            button(Action::Cancel, "signal.link.cancel", "Cancel", false, false),
         ],
         View::VaultUnavailable | View::ProtectedAccountUnavailable => vec![button(
             Action::Check,
             "signal.vault.retry",
             "Check secure storage",
-            668.0,
+            false,
             true,
         )],
         View::Linked { .. } | View::ChatUnavailable => vec![button(
             Action::OpenChat,
             "signal.chat.open",
             "Open conversations",
-            668.0,
+            false,
             true,
         )],
         View::HistoryReady | View::HistoryError { .. } if !crate::EXPERIMENTAL => vec![button(
             Action::SkipHistory,
             "signal.history.skip",
             "Continue without history",
-            668.0,
+            false,
             true,
         )],
         View::HistoryReady => vec![
@@ -143,14 +156,14 @@ fn buttons(view: &View) -> Vec<Button> {
                 Action::RestoreHistory,
                 "signal.history.restore",
                 "Restore text history",
-                594.0,
+                true,
                 true,
             ),
             button(
                 Action::SkipHistory,
                 "signal.history.skip",
                 "Continue without history",
-                668.0,
+                false,
                 false,
             ),
         ],
@@ -158,7 +171,7 @@ fn buttons(view: &View) -> Vec<Button> {
             Action::Cancel,
             "signal.history.pause",
             "Pause restore",
-            668.0,
+            false,
             false,
         )],
         View::HistoryError { restart, .. } => vec![
@@ -167,7 +180,7 @@ fn buttons(view: &View) -> Vec<Button> {
                     Action::RestartHistory,
                     "signal.history.restart",
                     "Restart download",
-                    594.0,
+                    true,
                     true,
                 )
             } else {
@@ -175,7 +188,7 @@ fn buttons(view: &View) -> Vec<Button> {
                     Action::RestoreHistory,
                     "signal.history.retry",
                     "Retry restore",
-                    594.0,
+                    true,
                     true,
                 )
             },
@@ -183,7 +196,7 @@ fn buttons(view: &View) -> Vec<Button> {
                 Action::SkipHistory,
                 "signal.history.skip",
                 "Continue without history",
-                668.0,
+                false,
                 false,
             ),
         ],
@@ -191,14 +204,14 @@ fn buttons(view: &View) -> Vec<Button> {
             Action::OpenChat,
             "signal.chat.open",
             "Open conversations",
-            668.0,
+            false,
             true,
         )],
         View::Pending => vec![button(
             Action::Reset,
             "signal.link.reset.review",
             "Reset after unlinking",
-            668.0,
+            false,
             false,
         )],
         View::ConfirmReset => vec![
@@ -206,10 +219,10 @@ fn buttons(view: &View) -> Vec<Button> {
                 Action::Reset,
                 "signal.link.reset.confirm",
                 "I removed the device",
-                594.0,
+                true,
                 true,
             ),
-            button(Action::Cancel, "signal.link.cancel", "Cancel", 668.0, false),
+            button(Action::Cancel, "signal.link.cancel", "Cancel", false, false),
         ],
         _ => vec![],
     }
@@ -222,19 +235,62 @@ pub fn hit(view: &View, x: i32, y: i32) -> Option<Action> {
         .map(|button| button.action)
 }
 
+fn ink() -> u32 {
+    if st::on() { st::INK } else { fp::g().ink_1 }
+}
+fn quiet() -> u32 {
+    if st::on() {
+        st::TILE_INK
+    } else {
+        fp::g().ink_2
+    }
+}
+
+fn tile(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
+    if st::on() {
+        st::tile(canvas, x, y, w, h, st::TILE);
+    } else {
+        canvas.round_rect(
+            fp::bounds(x, y, w, h),
+            fp::look().corner.tile * fp::SCALE,
+            fp::g().key,
+        );
+    }
+}
 fn words(canvas: &mut Canvas, fonts: &Typography, text: &str, x: f32, y: f32, color: u32) {
-    st::words(canvas, fonts, text, x, y, 360.0 - 2.0 * x, color);
+    let style = if st::on() {
+        st::text_style()
+    } else {
+        fp::t().body
+    };
+    let fit = fonts.fit(style, text, 360.0 - 2.0 * x);
+    fonts.label(canvas, style, &fit, x, y, color);
 }
-
 fn centered(canvas: &mut Canvas, fonts: &Typography, text: &str, y: f32, color: u32) {
-    let fit = fonts.fit(st::text_style(), text, 312.0);
-    st::words_centred(canvas, fonts, &fit, 180.0, y, color);
+    let style = if st::on() {
+        st::text_style()
+    } else {
+        fp::t().body
+    };
+    let fit = fonts.fit(style, text, 312.0);
+    fonts.label_mid(canvas, style, &fit, 24.0, 336.0, y, color);
 }
-
+fn figure(canvas: &mut Canvas, fonts: &Typography, value: &str, unit: &str, top: f32) {
+    if st::on() {
+        st::figure(canvas, fonts, value, unit, top);
+    } else {
+        let style = fp::t().readout_md;
+        let fit = fonts.fit(style, value, 312.0);
+        fonts.label_mid(canvas, style, &fit, 24.0, 336.0, top, ink());
+        if !unit.is_empty() {
+            centered(canvas, fonts, unit, top + style.line + 4.0, quiet());
+        }
+    }
+}
 fn status(canvas: &mut Canvas, fonts: &Typography, title: &str, subtitle: &str) {
-    st::tile(canvas, 12.0, 91.0, 336.0, 86.0, st::TILE);
-    words(canvas, fonts, title, 28.0, 108.0, st::INK);
-    words(canvas, fonts, subtitle, 28.0, 139.0, st::SOFT);
+    tile(canvas, 12.0, 91.0, 336.0, 86.0);
+    words(canvas, fonts, title, 28.0, 108.0, ink());
+    words(canvas, fonts, subtitle, 28.0, 139.0, quiet());
 }
 
 const QR: (f32, f32, f32, f32) = (40.0, 209.0, 280.0, 280.0);
@@ -245,13 +301,13 @@ fn draw_qr(canvas: &mut Canvas, qr: &QrCode) {
     let scale = rect.width().min(rect.height()) / full;
     let x0 = rect.x0 + (rect.width() - full * scale) / 2;
     let y0 = rect.y0 + (rect.height() - full * scale) / 2;
-    canvas.fill(rect, st::GROUND);
+    canvas.fill(rect, 0xffffffff);
     for y in 0..qr.size() {
         for x in 0..qr.size() {
             if qr.get_module(x, y) {
                 let left = x0 + (x + 4) * scale;
                 let top = y0 + (y + 4) * scale;
-                canvas.fill(Rect::new(left, top, left + scale, top + scale), st::INK);
+                canvas.fill(Rect::new(left, top, left + scale, top + scale), 0xff000000);
             }
         }
     }
@@ -263,8 +319,28 @@ pub fn draw(
     view: &View,
     pressed: Option<Action>,
 ) -> UiTreeSnapshot {
-    st::page(canvas);
-    st::name(canvas, fonts, "Signal", st::NAME_TOP);
+    if st::on() {
+        st::page(canvas);
+        st::name(canvas, fonts, "Signal", st::NAME_TOP);
+    } else {
+        canvas.fill(
+            Rect::new(
+                0,
+                fp::px(fp::parts::TOP),
+                violet::W as i32,
+                violet::H as i32,
+            ),
+            fp::g().chassis,
+        );
+        fonts.label(
+            canvas,
+            fp::t().title,
+            "Signal",
+            fp::tokens::layout::MARGIN,
+            46.0,
+            ink(),
+        );
+    }
     let mut tree = UiTreeSnapshot {
         app: "signal".into(),
         ..Default::default()
@@ -277,13 +353,7 @@ pub fn draw(
                 "Checking link status",
                 "Connecting securely to Signal",
             );
-            centered(
-                canvas,
-                fonts,
-                "Verifying this linked device…",
-                336.0,
-                st::INK,
-            );
+            centered(canvas, fonts, "Verifying this linked device…", 336.0, ink());
         }
         View::Ready => {
             status(
@@ -296,45 +366,44 @@ pub fn draw(
                     "Foreground direct text only"
                 },
             );
-            st::figure(canvas, fonts, "Violet", "", 242.0);
             centered(
                 canvas,
                 fonts,
                 "Your phone stays your primary device.",
-                340.0,
-                st::SOFT,
+                214.0,
+                quiet(),
             );
-            st::tile(canvas, 12.0, 407.0, 336.0, 132.0, st::TILE);
+            tile(canvas, 12.0, 264.0, 336.0, 144.0);
             words(
                 canvas,
                 fonts,
                 "1. Open Signal on your phone",
                 28.0,
-                426.0,
-                st::INK,
+                282.0,
+                ink(),
             );
             words(
                 canvas,
                 fonts,
                 "2. Settings > Linked devices",
                 28.0,
-                465.0,
-                st::INK,
+                325.0,
+                ink(),
             );
             words(
                 canvas,
                 fonts,
                 "3. Add a device and scan",
                 28.0,
-                504.0,
-                st::INK,
+                368.0,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "Credentials are stored on this device.",
-                566.0,
-                st::SOFT,
+                448.0,
+                quiet(),
             );
         }
         View::Connecting => {
@@ -349,7 +418,7 @@ pub fn draw(
                 fonts,
                 "Allow network access if Violet asks.",
                 336.0,
-                st::INK,
+                ink(),
             );
         }
         View::Scan {
@@ -373,7 +442,7 @@ pub fn draw(
                     "Approve the new device on your phone."
                 },
                 515.0,
-                st::INK,
+                ink(),
             );
             let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
             centered(
@@ -381,7 +450,7 @@ pub fn draw(
                 fonts,
                 &format!("Code expires in {remaining}s"),
                 552.0,
-                st::SOFT,
+                quiet(),
             );
             // The actual code and provisioning URL never appear in the semantic tree.
             let mut image = UiElement::from_rect(
@@ -400,7 +469,7 @@ pub fn draw(
                 "Phone authorized",
                 "Ready to finish linked-device registration",
             );
-            st::figure(
+            figure(
                 canvas,
                 fonts,
                 if *history { "Violet History" } else { "Violet" },
@@ -412,14 +481,14 @@ pub fn draw(
                 fonts,
                 "This name appears in Linked devices.",
                 354.0,
-                st::SOFT,
+                quiet(),
             );
             centered(
                 canvas,
                 fonts,
                 "Complete linking to your Signal account.",
                 449.0,
-                st::INK,
+                ink(),
             );
         }
         View::Linking => {
@@ -434,7 +503,7 @@ pub fn draw(
                 fonts,
                 "Keep Violet open until this finishes.",
                 336.0,
-                st::INK,
+                ink(),
             );
         }
         View::Linked { verified } => {
@@ -448,21 +517,21 @@ pub fn draw(
                     "Saved on this device"
                 },
             );
-            st::figure(canvas, fonts, "Violet", "", 262.0);
+            figure(canvas, fonts, "Violet", "", 262.0);
             centered(
                 canvas,
                 fonts,
                 "You can manage this device from Signal",
                 355.0,
-                st::INK,
+                ink(),
             );
-            centered(canvas, fonts, "on your primary phone.", 383.0, st::INK);
+            centered(canvas, fonts, "on your primary phone.", 383.0, ink());
             centered(
                 canvas,
                 fonts,
                 "Opening your private conversations…",
                 492.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::ChatUnavailable => {
@@ -477,19 +546,30 @@ pub fn draw(
                 fonts,
                 "Could not open protected message storage.",
                 326.0,
-                st::INK,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "Unlock Violet or retry when ready.",
                 372.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::HistoryReady | View::HistoryError { .. } if !crate::EXPERIMENTAL => {
-            status(canvas, fonts, "History import pending", "Unavailable in the direct text release");
-            centered(canvas, fonts, "Continue with your existing linked account.", 320.0, st::INK);
+            status(
+                canvas,
+                fonts,
+                "History import pending",
+                "Unavailable in the direct text release",
+            );
+            centered(
+                canvas,
+                fonts,
+                "Continue with your existing linked account.",
+                320.0,
+                ink(),
+            );
         }
         View::HistoryReady => {
             status(
@@ -503,21 +583,21 @@ pub fn draw(
                 fonts,
                 "Restore previous one-to-one text chats.",
                 308.0,
-                st::INK,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "Group history and old media are pending.",
                 351.0,
-                st::SOFT,
+                quiet(),
             );
             centered(
                 canvas,
                 fonts,
                 "Your encrypted transfer resumes after a pause.",
                 450.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::HistoryProgress(progress) => {
@@ -543,8 +623,8 @@ pub fn draw(
                 ),
             };
             status(canvas, fonts, title, "Your linked account is protected");
-            centered(canvas, fonts, &detail, 326.0, st::INK);
-            centered(canvas, fonts, "You can pause and resume.", 395.0, st::SOFT);
+            centered(canvas, fonts, &detail, 326.0, ink());
+            centered(canvas, fonts, "You can pause and resume.", 395.0, quiet());
             tree.elements.push(UiElement::from_rect(
                 "signal.history.progress",
                 "status",
@@ -559,13 +639,13 @@ pub fn draw(
                 "History restore paused",
                 "Your linked account remains saved",
             );
-            words(canvas, fonts, message, 28.0, 316.0, st::INK);
+            words(canvas, fonts, message, 28.0, 316.0, ink());
             centered(
                 canvas,
                 fonts,
                 "Continue without history if you prefer.",
                 447.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::HistoryRestored { rows, partial } => {
@@ -575,13 +655,13 @@ pub fn draw(
                 "Text history restored",
                 "The imported history is protected",
             );
-            st::figure(canvas, fonts, &rows.to_string(), "messages", 254.0);
+            figure(canvas, fonts, &rows.to_string(), "messages", 254.0);
             centered(
                 canvas,
                 fonts,
                 "Recent restored text is available in conversations.",
                 360.0,
-                st::INK,
+                ink(),
             );
             if *partial {
                 centered(
@@ -589,14 +669,14 @@ pub fn draw(
                     fonts,
                     "Group details and old media are pending.",
                     430.0,
-                    st::SOFT,
+                    quiet(),
                 );
                 centered(
                     canvas,
                     fonts,
                     "The encrypted original archive is retained.",
                     470.0,
-                    st::SOFT,
+                    quiet(),
                 );
             }
         }
@@ -612,28 +692,28 @@ pub fn draw(
                 fonts,
                 "Your credentials are protected.",
                 296.0,
-                st::INK,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "Check Linked devices on your phone",
                 342.0,
-                st::INK,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "to see if Violet was registered.",
                 370.0,
-                st::INK,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "Remove Violet on your phone before resetting.",
                 468.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::ConfirmReset => {
@@ -643,26 +723,20 @@ pub fn draw(
                 "Reset interrupted link",
                 "Check your primary phone first",
             );
-            centered(
-                canvas,
-                fonts,
-                "Open Signal's Linked devices.",
-                282.0,
-                st::INK,
-            );
+            centered(canvas, fonts, "Open Signal's Linked devices.", 282.0, ink());
             centered(
                 canvas,
                 fonts,
                 "Remove Violet if it appears there.",
                 330.0,
-                st::INK,
+                ink(),
             );
             centered(
                 canvas,
                 fonts,
                 "Reset then clears local pending credentials.",
                 425.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::ProtectedAccountUnavailable => {
@@ -672,10 +746,34 @@ pub fn draw(
                 "Protected data unavailable",
                 "Existing protected data is preserved",
             );
-            centered(canvas, fonts, "Unlock Violet and check secure storage.", 306.0, st::INK);
-            centered(canvas, fonts, "If you recently updated Signal,", 365.0, st::SOFT);
-            centered(canvas, fonts, "reopen the original app version.", 394.0, st::SOFT);
-            centered(canvas, fonts, "This app cannot authorize key migration.", 436.0, st::SOFT);
+            centered(
+                canvas,
+                fonts,
+                "Unlock Violet and check secure storage.",
+                306.0,
+                ink(),
+            );
+            centered(
+                canvas,
+                fonts,
+                "If you recently updated Signal,",
+                365.0,
+                quiet(),
+            );
+            centered(
+                canvas,
+                fonts,
+                "reopen the original app version.",
+                394.0,
+                quiet(),
+            );
+            centered(
+                canvas,
+                fonts,
+                "This app cannot authorize key migration.",
+                436.0,
+                quiet(),
+            );
         }
         View::VaultUnavailable => {
             status(
@@ -684,19 +782,13 @@ pub fn draw(
                 "Secure storage unavailable",
                 "Violet could not open the account vault",
             );
-            centered(
-                canvas,
-                fonts,
-                "Unlock Violet and try again.",
-                326.0,
-                st::INK,
-            );
+            centered(canvas, fonts, "Unlock Violet and try again.", 326.0, ink());
             centered(
                 canvas,
                 fonts,
                 "Account data will stay encrypted.",
                 372.0,
-                st::SOFT,
+                quiet(),
             );
         }
         View::Error(message) => {
@@ -706,7 +798,7 @@ pub fn draw(
                 "Link could not finish",
                 "Try again when you are ready",
             );
-            centered(canvas, fonts, message, 330.0, st::INK);
+            centered(canvas, fonts, message, 330.0, ink());
         }
         View::Hidden => {
             status(canvas, fonts, "Signal", "Account data is protected");
@@ -719,23 +811,39 @@ pub fn draw(
             button.rect.width() as f32 / fp::SCALE,
             button.rect.height() as f32 / fp::SCALE,
         );
-        st::key(
-            canvas,
-            fonts,
-            dims.0,
-            dims.1,
-            dims.2,
-            dims.3,
-            button.label,
-            button.dark,
-            if pressed == Some(button.action) {
-                1.0_f32
-            } else {
-                0.0_f32
-            },
-            0.0,
-            |_, _, _, _, _| {},
-        );
+        let down = pressed == Some(button.action);
+        if st::on() {
+            st::key(
+                canvas,
+                fonts,
+                dims.0,
+                dims.1,
+                dims.2,
+                dims.3,
+                button.label,
+                button.dark,
+                down,
+                0.0,
+                |_, _, _, _, _| {},
+            );
+        } else {
+            fp::parts::key(
+                canvas,
+                fonts,
+                dims.0,
+                dims.1,
+                dims.2,
+                dims.3,
+                button.label,
+                None,
+                if button.dark {
+                    fp::parts::Tone::Strong
+                } else {
+                    fp::parts::Tone::Key
+                },
+                down,
+            );
+        }
         tree.elements.push(UiElement::from_rect(
             button.id,
             "button",
@@ -762,6 +870,57 @@ mod tests {
     }
 
     #[test]
+    fn pairing_code_and_footer_keep_their_geometry_in_both_appearances() {
+        let _look = fp::look::hold_worn();
+        let previous = fp::look().settings.clone();
+        let fonts = Typography::load();
+        let qr = QrCode::encode_text(
+            "sgnl://linkdevice?uuid=synthetic-layout-only",
+            QrCodeEcc::Medium,
+        )
+        .unwrap();
+        let n = qr.size() + 8;
+        let rect = st::rect(QR.0, QR.1, QR.2, QR.3);
+        let scale = rect.width().min(rect.height()) / n;
+        let quiet_x = rect.x0 + (rect.width() - n * scale) / 2;
+        let quiet_y = rect.y0 + (rect.height() - n * scale) / 2;
+        for settings in [
+            vec![("form", "faceplate"), ("appearance", "light")],
+            vec![
+                ("form", "faceplate"),
+                ("appearance", "dark"),
+                ("typeScale", "large"),
+            ],
+            vec![("form", "studio"), ("appearance", "light")],
+        ] {
+            fp::look::wear(fp::look::settings_from(&settings));
+            let mut canvas = Canvas::new(violet::W, violet::H);
+            let view = View::Scan {
+                qr: qr.clone(),
+                deadline: Instant::now() + Duration::from_secs(90),
+                history: false,
+            };
+            let tree = draw(&mut canvas, &fonts, &view, None);
+            let pixel = |x: i32, y: i32| canvas.px[y as usize * violet::W + x as usize];
+            assert_eq!(pixel(quiet_x + 1, quiet_y + 1), 0xffffffff);
+            assert_eq!(
+                pixel(
+                    quiet_x + 4 * scale + scale / 2,
+                    quiet_y + 4 * scale + scale / 2
+                ),
+                0xff000000
+            );
+            assert!(!fp::semantics::to_json(&tree).contains("synthetic-layout-only"));
+            let cancel = buttons(&view)[0].rect;
+            assert!(cancel.y0 > rect.y1 && cancel.y1 == fp::px(800.0 - st::FOOT_BOTTOM));
+            let confirm = buttons(&View::Confirm { history: false });
+            assert!(confirm[0].rect.y1 < confirm[1].rect.y0);
+            assert!(confirm.iter().all(|b| b.rect.height() >= fp::px(44.0)));
+        }
+        fp::look::wear(previous);
+    }
+
+    #[test]
     fn pairing_ui_exposes_actions_but_never_the_code() {
         let fonts = Typography::load();
         let mut canvas = Canvas::new(violet::W, violet::H);
@@ -778,7 +937,14 @@ mod tests {
                 .any(|element| element.id == "signal.link.qr" && !element.enabled)
         );
         assert!(!fp::semantics::to_json(&tree).contains(url));
-        assert!(hit(&screen, 360, 1390) == Some(Action::Cancel));
+        let cancel = buttons(&screen)[0].rect;
+        assert!(
+            hit(
+                &screen,
+                (cancel.x0 + cancel.x1) / 2,
+                (cancel.y0 + cancel.y1) / 2
+            ) == Some(Action::Cancel)
+        );
         assert!(hit(&screen, 360, 600).is_none());
         let tree = draw(&mut canvas, &fonts, &View::Confirm { history: false }, None);
         assert!(
@@ -786,12 +952,20 @@ mod tests {
                 .iter()
                 .any(|element| element.id == "signal.link.confirm")
         );
-        assert!(hit(&View::Confirm { history: false }, 360, 1250) == Some(Action::Confirm));
+        let confirm = buttons(&View::Confirm { history: false })[0].rect;
+        assert!(
+            hit(
+                &View::Confirm { history: false },
+                (confirm.x0 + confirm.x1) / 2,
+                (confirm.y0 + confirm.y1) / 2
+            ) == Some(Action::Confirm)
+        );
+        let ready = buttons(&View::Ready);
         if crate::EXPERIMENTAL {
-            assert!(hit(&View::Ready, 360, 1250) == Some(Action::StartHistory));
+            assert!(ready[0].action == Action::StartHistory);
         } else {
-            assert!(hit(&View::Ready, 360, 1250).is_none());
-            assert!(hit(&View::Ready, 360, 1390) == Some(Action::Start));
+            assert_eq!(ready.len(), 1);
+            assert!(ready[0].action == Action::Start);
             let pending = buttons(&View::HistoryReady);
             assert_eq!(pending.len(), 1);
             assert!(pending[0].action == Action::SkipHistory);
